@@ -28,31 +28,37 @@ jobs:
           }
           tar.exe -xf core.zip source/scripthook-vi source/minhook source/imgui source/zycore source/zydis
 
-      - name: Configure CMake (x64)
+      - name: Configure CMake (x64 with ScriptHook VI core)
         shell: pwsh
         run: |
           $work = $PWD.Path
+          $deps = foreach ($lib in 'minhook','imgui','zycore','zydis') {
+            "-DFETCHCONTENT_SOURCE_DIR_$($lib.ToUpperInvariant())=$work/source/$lib"
+          }
           cmake -S probe -B plugin -A x64 `
             "-DSHVI_SOURCE_DIR=$work/source/scripthook-vi" `
-            -DLARP_BUILD_SHVI_CAMERA_CORE=OFF
+            -DLARP_BUILD_SHVI_CAMERA_CORE=ON `
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON @deps
 
-      - name: Build story_probe.asi and regression tests
+      - name: Build shvi_core.dll, story_probe.asi, and regression tests
         shell: pwsh
         run: |
-          cmake --build plugin --config Release --target story_probe coop_regression p2p_regression
+          cmake --build plugin --config Release --target larp_camera_core story_probe coop_regression p2p_regression
 
       - name: Run P2P and Co-op regression tests
         shell: pwsh
         run: |
           ctest --test-dir plugin -C Release --output-on-failure
 
-      - name: Package GTAVI-P2P-Coop easy installer ZIP
+      - name: Package GTAVI-P2P-Coop universal + Suspect Launcher ZIP
         shell: pwsh
         run: |
           $stage = Join-Path $PWD.Path 'dist/GTAVI-P2P-Coop'
-          New-Item -ItemType Directory -Force -Path "$stage/mod", "$stage/scripts", "$stage/docs" | Out-Null
-          Copy-Item 'plugin/Release/story_probe.asi' "$stage/mod/story_probe.asi"
-          Copy-Item 'runtime/shvi/coop.ini' "$stage/mod/coop.ini"
+          New-Item -ItemType Directory -Force -Path "$stage/plugins", "$stage/natives", "$stage/scripts", "$stage/docs" | Out-Null
+          Copy-Item 'plugin/shvi/Release/shvi_core.dll' "$stage/shvi_core.dll"
+          Copy-Item 'plugin/Release/story_probe.asi' "$stage/plugins/story_probe.asi"
+          Copy-Item 'runtime/shvi/natives/1794606036.json' "$stage/natives/1794606036.json"
+          Copy-Item 'runtime/shvi/coop.ini' "$stage/coop.ini"
           Copy-Item 'Install-GTAVI-P2P-Coop.cmd' "$stage/Install-GTAVI-P2P-Coop.cmd"
           Copy-Item 'scripts/install-p2p.ps1' "$stage/scripts/install-p2p.ps1"
           Copy-Item 'Configure-P2P.ps1' "$stage/Configure-P2P.ps1"
@@ -77,4 +83,4 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           gh release create $tag dist/GTAVI-P2P-Coop-Windows-x64.zip `
             --title "GTAVI-P2P-Coop $tag" `
-            --notes "Universal 2-4 Player Peer-to-Peer (UDP) Co-op mod for GTA VI Story Mode. Extract the ZIP and double-click **Install-GTAVI-P2P-Coop.cmd** to install."
+            --notes "Universal 2-4 Player Peer-to-Peer (UDP) Co-op mod for GTA VI Story Mode (includes ScriptHook VI core + NativeDB). For **Suspect Launcher**, drag and drop this ZIP onto the launcher window — or extract and double-click **Install-GTAVI-P2P-Coop.cmd**."

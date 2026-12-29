@@ -6,14 +6,16 @@ Works as a universal **ScriptHook VI (`.asi`) mod** with no runtime or launcher 
 
 ---
 
-## Easy Install (3 Steps)
+## Easy Install
 
-1. Download **`GTAVI-P2P-Coop-Windows-x64.zip`** from the **[Releases](../../releases/latest)** page (or the latest green run in **[Actions](../../actions)**).
-2. Extract the ZIP anywhere and double-click **`Install-GTAVI-P2P-Coop.cmd`**.
-3. Pick your GTA VI game or runtime folder when prompted—the installer automatically places `story_probe.asi` and `coop.ini` into the right `plugins` folder, updates `SHA256SUMS.txt` if present, and lets you set your player name and Host/Join settings.
+### Suspect Launcher (1-Step Drag & Drop)
+1. Download **`GTAVI-P2P-Coop-Windows-x64.zip`** from the **[Releases](../../releases/latest)** page.
+2. **Drag and drop the ZIP** (without extracting) onto the **Suspect Launcher** window (or click **Mods → Add mod…**).
+3. Launch GTA VI and press **F8** in Story Mode!
 
-### Manual Install (Drop-in)
-Copy `mod/story_probe.asi` and `mod/coop.ini` into your GTA VI **ScriptHook VI `plugins`** folder and launch the game normally.
+### Any Other GTA VI Launcher / Port (One-Click Installer)
+1. Download and extract **`GTAVI-P2P-Coop-Windows-x64.zip`** from **[Releases](../../releases/latest)**.
+2. Double-click **`Install-GTAVI-P2P-Coop.cmd`** — it auto-detects `%LOCALAPPDATA%\Suspect\mods` or lets you pick any GTA VI runtime/game folder, installs `shvi_core.dll`, `plugins/story_probe.asi`, `natives/1794606036.json`, and `coop.ini`, and walks you through P2P setup.
 
 ---
 
