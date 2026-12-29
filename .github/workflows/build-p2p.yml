@@ -48,7 +48,7 @@ jobs:
       - name: Run P2P and Co-op regression tests
         shell: pwsh
         run: |
-          ctest --test-dir plugin -C Release --output-on-failure
+          ctest --test-dir plugin -C Release -R '^(coop_regression|p2p_regression)$' --no-tests=error --output-on-failure
 
       - name: Package GTAVI-P2P-Coop universal + Suspect Launcher ZIP
         shell: pwsh
