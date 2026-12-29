@@ -182,6 +182,13 @@ bool DecodeTeleportEvent(const std::uint8_t* data, std::size_t size, std::uint32
 Mode ParseMode(std::string_view value);
 const char* ModeKey(Mode mode);
 
+// Host Invite helpers (format/parse shareable invites and Windows clipboard integration).
+std::vector<std::string> GetLocalIpv4Addresses();
+std::string FormatInvite(std::string_view hostIp, std::uint16_t port, std::uint32_t sessionId = 0);
+bool ParseInvite(std::string_view raw, std::string& outHost, std::uint16_t& outPort);
+bool CopyTextToClipboard(std::string_view text);
+std::string ReadTextFromClipboard();
+
 // Non-blocking UDP peer-to-peer session supporting 2 to 4 players.
 // Slot 0 is always the Host (P1); Slots 1..3 are remote clients (P2..P4).
 // On every machine, the local player has `LocalSlot()` in 0..3, and the remaining

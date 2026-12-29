@@ -26,7 +26,8 @@ enum class Operation {
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
     ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut,
-    P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered
+    P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered,
+    P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -130,6 +131,8 @@ struct View {
     bool p2pSyncWorld = true;
     std::string p2pEndpoint = "127.0.0.1:7777";
     std::string p2pPlayerName = "Player";
+    std::string p2pInviteCode;
+    bool p2pHasMultipleIps = false;
     std::string p2pLastError;
     std::vector<P2PPeerRow> p2pPeers;
     bool p2pLanScanning = false;
@@ -152,7 +155,8 @@ struct View {
             p2pStatus == other.p2pStatus && p2pActive == other.p2pActive &&
             p2pIsHost == other.p2pIsHost && p2pConnected == other.p2pConnected &&
             p2pSyncWorld == other.p2pSyncWorld && p2pEndpoint == other.p2pEndpoint &&
-            p2pPlayerName == other.p2pPlayerName && p2pLastError == other.p2pLastError &&
+            p2pPlayerName == other.p2pPlayerName && p2pInviteCode == other.p2pInviteCode &&
+            p2pHasMultipleIps == other.p2pHasMultipleIps && p2pLastError == other.p2pLastError &&
             p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
             p2pDiscovered == other.p2pDiscovered;
     }
@@ -307,9 +311,12 @@ public:
         }
         if (!view.p2pActive) {
             Button(p2p, "Host P2P Session", {Operation::P2PHost})
-                .Hint("Listen for up to 3 friends on the port configured in coop.ini");
+                .Hint("Start hosting (2-4 players) and generate a shareable Host Invite");
+            Button(p2p, "Join from Clipboard Invite", {Operation::P2PJoinClipboard})
+                .Hint("Copy your friend's GTAVI-P2P:// invite (or IP:Port) and click here to join");
             Button(p2p, "Join P2P Session", {Operation::P2PJoin})
-                .Hint("Connect to p2p_host:p2p_port configured in coop.ini");
+                .Tag(view.p2pEndpoint, kStatus)
+                .Hint("Connect to saved p2p_host:p2p_port");
             Button(p2p, view.p2pLanScanning ? "Stop LAN Scan" : "Scan for LAN Hosts", {Operation::P2PScanLan})
                 .Tag(view.p2pLanScanning ? "Scanning..." : "", view.p2pLanScanning ? kTagCreating : kTagMuted)
                 .Hint("Auto-discover active P2P hosts on your local network");
@@ -320,6 +327,16 @@ public:
             }
         } else {
             if (view.p2pIsHost) {
+                if (!view.p2pInviteCode.empty()) {
+                    p2p.Section("Host Invite: " + view.p2pInviteCode);
+                }
+                Button(p2p, "Copy Host Invite", {Operation::P2PCopyInvite})
+                    .Tag("Ctrl+V", kTagOn)
+                    .Hint("Copy your invite link to clipboard and paste it to your friends");
+                if (view.p2pHasMultipleIps) {
+                    Button(p2p, "Switch Invite Network IP", {Operation::P2PCycleInviteIp})
+                        .Hint("Cycle between LAN / Tailscale / ZeroTier IP addresses");
+                }
                 Button(p2p, "Summon all peers to me", {Operation::Reunite})
                     .Hint("Teleport all connected remote players to your location");
             } else if (view.p2pConnected) {

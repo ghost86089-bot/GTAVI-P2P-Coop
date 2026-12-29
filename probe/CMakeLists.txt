@@ -36,5 +36,5 @@ add_test(NAME coop_regression COMMAND coop_regression)
 
 add_executable(p2p_regression build/p2p_regression.cpp coop_p2p.cpp)
 target_compile_features(p2p_regression PRIVATE cxx_std_17)
-target_link_libraries(p2p_regression PRIVATE ws2_32)
+target_link_libraries(p2p_regression PRIVATE user32 ws2_32)
 add_test(NAME p2p_regression COMMAND p2p_regression)

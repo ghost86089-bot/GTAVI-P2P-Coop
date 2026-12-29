@@ -24,15 +24,16 @@ Works as a universal **ScriptHook VI (`.asi`) mod** with no runtime or launcher 
 Once in Story Mode, press **F8** (or **LB/L1 + D-pad Left** on controller) and open **Peer-to-Peer (P2P)**:
 
 ### Host (P1)
-- Select **Host P2P Session** (listens on UDP port `7777` by default).
+- Select **Host P2P Session** — this automatically generates and copies your **Host Invite** (`GTAVI-P2P://<ip>:<port>/<room>`) to your clipboard!
+- Paste (**Ctrl+V**) the invite to your friends in Discord/chat. You can click **Copy Host Invite** again anytime (or **Switch Invite Network IP** if you use Tailscale/ZeroTier).
 - Use **Summon all peers to me** (or **Reunite team**) to bring connected friends to your location.
 
 ### Friends (P2–P4)
-- **Same Wi-Fi / LAN / Tailscale / ZeroTier / Radmin VPN (Easiest):**
+- **Join via Host Invite (Easiest):**
+  1. Copy the Host's `GTAVI-P2P://...` invite from Discord/chat (**Ctrl+C**).
+  2. In-game, open **F8 → Peer-to-Peer (P2P) → Join from Clipboard Invite**.
+- **Same Wi-Fi / LAN Auto-Discovery:**
   - Open **F8 → Peer-to-Peer (P2P) → Scan for LAN Hosts** and click your friend's session to join.
-- **Direct IP / Port Forwarding:**
-  - Host forwards **UDP port 7777** (and allows UDP `7777` in Windows Firewall).
-  - Run `Configure-P2P.ps1` (or edit `coop.ini`) to set `p2p_host` to the host's IP, then select **Join P2P Session**.
 
 ---
 

@@ -190,6 +190,25 @@ bool test_lan_discovery() {
     return hosts[0].port == port && hosts[0].hostName == "LanHostP1" && hosts[0].playerCount == 1;
 }
 
+bool test_host_invite_parse() {
+    const std::string inv = coop_p2p::FormatInvite("192.168.1.42", 7788, 0x1234ABCDu);
+    if (inv != "GTAVI-P2P://192.168.1.42:7788/ABCD") return false;
+
+    std::string host;
+    std::uint16_t port = 0;
+    if (!coop_p2p::ParseInvite("Join me! " + inv + " \r\n", host, port)) return false;
+    if (host != "192.168.1.42" || port != 7788) return false;
+
+    if (!coop_p2p::ParseInvite("100.64.0.5:7777", host, port)) return false;
+    if (host != "100.64.0.5" || port != 7777) return false;
+
+    if (!coop_p2p::ParseInvite("10.0.0.12", host, port)) return false;
+    if (host != "10.0.0.12" || port != coop_p2p::kDefaultPort) return false;
+
+    if (coop_p2p::ParseInvite("not an invite @@@", host, port)) return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -207,6 +226,10 @@ int main() {
     }
     if (!test_lan_discovery()) {
         std::fprintf(stderr, "FAIL: test_lan_discovery\n");
+        return 1;
+    }
+    if (!test_host_invite_parse()) {
+        std::fprintf(stderr, "FAIL: test_host_invite_parse\n");
         return 1;
     }
     std::printf("p2p_regression: ALL TESTS PASSED\n");

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 
@@ -422,6 +424,129 @@ const char* ModeKey(Mode mode) {
         case Mode::Client: return "join";
         default:           return "off";
     }
+}
+
+std::vector<std::string> GetLocalIpv4Addresses() {
+    std::vector<std::string> out;
+    WSADATA wsa{};
+    const bool started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    char hostName[256]{};
+    if (gethostname(hostName, sizeof(hostName)) == 0) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(hostName, nullptr, &hints, &res) == 0 && res) {
+            for (addrinfo* p = res; p; p = p->ai_next) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
+                char ipBuf[INET_ADDRSTRLEN]{};
+                if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
+                const std::string ip(ipBuf);
+                if (ip == "127.0.0.1" || ip == "0.0.0.0" || ip.rfind("169.254.", 0) == 0) continue;
+                if (std::find(out.begin(), out.end(), ip) == out.end()) out.push_back(ip);
+            }
+            freeaddrinfo(res);
+        }
+    }
+    if (started) WSACleanup();
+    if (out.empty()) out.push_back("127.0.0.1");
+    return out;
+}
+
+std::string FormatInvite(std::string_view hostIp, std::uint16_t port, std::uint32_t sessionId) {
+    std::string out = "GTAVI-P2P://";
+    out += hostIp.empty() ? std::string("127.0.0.1") : std::string(hostIp);
+    out += ":";
+    out += std::to_string(port ? port : kDefaultPort);
+    if (sessionId != 0) {
+        char hex[12]{};
+        std::snprintf(hex, sizeof(hex), "/%04X", static_cast<unsigned>(sessionId & 0xFFFFu));
+        out += hex;
+    }
+    return out;
+}
+
+bool ParseInvite(std::string_view raw, std::string& outHost, std::uint16_t& outPort) {
+    // Trim surrounding whitespace, quotes, and newlines (e.g. copied from Discord/chat).
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' ||
+                            raw.front() == '\n' || raw.front() == '"' || raw.front() == '\'' || raw.front() == '`')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' ||
+                            raw.back() == '\n' || raw.back() == '"' || raw.back() == '\'' || raw.back() == '`')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) return false;
+
+    // Extract GTAVI-P2P:// substring if embedded in a chat message.
+    constexpr std::string_view kPrefix = "GTAVI-P2P://";
+    const auto pos = raw.find(kPrefix);
+    if (pos != std::string_view::npos) {
+        raw.remove_prefix(pos + kPrefix.size());
+        const auto endWs = raw.find_first_of(" \t\r\n\"'`");
+        if (endWs != std::string_view::npos) raw = raw.substr(0, endWs);
+    }
+
+    // Strip optional /ROOM suffix.
+    const auto slash = raw.find('/');
+    if (slash != std::string_view::npos) raw = raw.substr(0, slash);
+    if (raw.empty()) return false;
+
+    std::uint16_t port = kDefaultPort;
+    std::string_view host = raw;
+    const auto colon = raw.rfind(':');
+    if (colon != std::string_view::npos) {
+        host = raw.substr(0, colon);
+        const std::string portStr(raw.substr(colon + 1));
+        if (portStr.empty()) return false;
+        char* endPtr = nullptr;
+        const long parsed = std::strtol(portStr.c_str(), &endPtr, 10);
+        if (!endPtr || *endPtr != '\0' || parsed < 1 || parsed > 65535) return false;
+        port = static_cast<std::uint16_t>(parsed);
+    }
+    if (host.empty() || host.size() > 128) return false;
+    for (char c : host) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    outHost = std::string(host);
+    outPort = port;
+    return true;
+}
+
+bool CopyTextToClipboard(std::string_view text) {
+    if (!OpenClipboard(nullptr)) return false;
+    EmptyClipboard();
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+    if (!mem) {
+        CloseClipboard();
+        return false;
+    }
+    if (void* ptr = GlobalLock(mem)) {
+        std::memcpy(ptr, text.data(), text.size());
+        static_cast<char*>(ptr)[text.size()] = '\0';
+        GlobalUnlock(mem);
+        SetClipboardData(CF_TEXT, mem);
+        CloseClipboard();
+        return true;
+    }
+    GlobalFree(mem);
+    CloseClipboard();
+    return false;
+}
+
+std::string ReadTextFromClipboard() {
+    if (!OpenClipboard(nullptr)) return {};
+    std::string result;
+    if (HANDLE h = GetClipboardData(CF_TEXT)) {
+        if (const char* ptr = static_cast<const char*>(GlobalLock(h))) {
+            result.assign(ptr, std::min<std::size_t>(std::strlen(ptr), 512));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return result;
 }
 
 // -----------------------------------------------------------------------------

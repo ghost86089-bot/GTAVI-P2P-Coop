@@ -4142,6 +4142,8 @@ void run(void*) {
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
     coop_p2p::Config p2pConfig = load_p2p_config(coopIni);
     coop_p2p::Session p2pSession;
+    std::vector<std::string> p2pLocalIps;
+    std::size_t p2pInviteIpIndex = 0;
     bool p2pAutoStarted = false;
     bool p2pLanScanning = false;
     bool p2pPrevLocalShooting = false;
@@ -5015,6 +5017,12 @@ void run(void*) {
                 view.p2pSyncWorld = p2pConfig.syncWorld;
                 view.p2pPlayerName = p2pConfig.playerName;
                 view.p2pEndpoint = p2pConfig.hostAddress + ":" + std::to_string(p2pConfig.port);
+                if (p2pSession.IsHost()) {
+                    if (p2pLocalIps.empty()) p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
+                    const std::string& ip = p2pLocalIps[p2pInviteIpIndex % p2pLocalIps.size()];
+                    view.p2pInviteCode = coop_p2p::FormatInvite(ip, p2pSession.BoundPort(), p2pSession.SessionId());
+                    view.p2pHasMultipleIps = p2pLocalIps.size() > 1;
+                }
                 view.p2pLastError = p2pSession.LastError();
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
                 if (view.p2pLanScanning) {
@@ -5180,9 +5188,66 @@ void run(void*) {
                         p2pConfig = load_p2p_config(coopIni);
                         if (p2pSession.StartHost(p2pConfig.port, p2pConfig.playerName, tNow)) {
                             coopCam.selected = false;
-                            char msg[128];
-                            std::snprintf(msg, sizeof(msg), "P2P Hosting on UDP port %u",
-                                          static_cast<unsigned>(p2pSession.BoundPort()));
+                            p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
+                            p2pInviteIpIndex = 0;
+                            const std::string invite = coop_p2p::FormatInvite(
+                                p2pLocalIps[0], p2pSession.BoundPort(), p2pSession.SessionId());
+                            coop_p2p::CopyTextToClipboard(invite);
+                            char msg[180];
+                            std::snprintf(msg, sizeof(msg), "Hosting P2P! Invite copied: %s", invite.c_str());
+                            api->log(msg);
+                            set_status(msg);
+                        } else {
+                            set_status(p2pSession.LastError().c_str());
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PCopyInvite: {
+                        if (p2pSession.IsHost()) {
+                            if (p2pLocalIps.empty()) p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
+                            const std::string& ip = p2pLocalIps[p2pInviteIpIndex % p2pLocalIps.size()];
+                            const std::string invite = coop_p2p::FormatInvite(
+                                ip, p2pSession.BoundPort(), p2pSession.SessionId());
+                            if (coop_p2p::CopyTextToClipboard(invite)) {
+                                set_status(("Host Invite copied: " + invite).c_str());
+                            } else {
+                                set_status("Could not access Windows clipboard");
+                            }
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PCycleInviteIp: {
+                        if (p2pSession.IsHost()) {
+                            p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
+                            if (!p2pLocalIps.empty()) {
+                                p2pInviteIpIndex = (p2pInviteIpIndex + 1) % p2pLocalIps.size();
+                                const std::string invite = coop_p2p::FormatInvite(
+                                    p2pLocalIps[p2pInviteIpIndex], p2pSession.BoundPort(), p2pSession.SessionId());
+                                coop_p2p::CopyTextToClipboard(invite);
+                                set_status(("Invite switched & copied: " + invite).c_str());
+                            }
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PJoinClipboard: {
+                        if (p2pLanScanning) { p2pSession.StopLanScan(); p2pLanScanning = false; }
+                        const std::string clip = coop_p2p::ReadTextFromClipboard();
+                        std::string hostIp;
+                        std::uint16_t hostPort = coop_p2p::kDefaultPort;
+                        if (!coop_p2p::ParseInvite(clip, hostIp, hostPort)) {
+                            set_status("Clipboard has no valid invite (copy GTAVI-P2P://ip:port first)");
+                            break;
+                        }
+                        p2pConfig = load_p2p_config(coopIni);
+                        p2pConfig.hostAddress = hostIp;
+                        p2pConfig.port = hostPort;
+                        save_coop_setting(coopIni, "p2p_host", hostIp);
+                        save_coop_setting(coopIni, "p2p_port", std::to_string(hostPort));
+                        if (p2pSession.StartClient(hostIp, hostPort, p2pConfig.playerName, tNow)) {
+                            coopCam.selected = false;
+                            char msg[160];
+                            std::snprintf(msg, sizeof(msg), "Joining Host Invite %s:%u...",
+                                          hostIp.c_str(), static_cast<unsigned>(hostPort));
                             api->log(msg);
                             set_status(msg);
                         } else {
