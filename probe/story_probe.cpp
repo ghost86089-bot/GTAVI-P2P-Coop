@@ -5024,6 +5024,14 @@ void run(void*) {
                     view.p2pHasMultipleIps = p2pLocalIps.size() > 1;
                 }
                 view.p2pLastError = p2pSession.LastError();
+                if (p2pSession.IsActive()) {
+                    const auto tx = p2pSession.PacketsSent();
+                    const auto rx = p2pSession.PacketsReceived();
+                    view.p2pTraffic = "UDP Packets: TX " + std::to_string(tx) + " / RX " + std::to_string(rx);
+                    if (p2pSession.IsClient() && !p2pSession.IsConnected() && tx >= 3 && rx == 0) {
+                        view.p2pTraffic += " (No reply: allow UDP " + std::to_string(p2pConfig.port) + " in Host Firewall)";
+                    }
+                }
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
                 if (view.p2pLanScanning) {
                     for (const auto& h : p2pSession.DiscoveredHosts()) {

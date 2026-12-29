@@ -214,6 +214,8 @@ public:
     std::uint16_t BoundPort() const { return boundPort_; }
     std::uint32_t SessionId() const { return sessionId_; }
     const std::string& LastError() const { return lastError_; }
+    std::uint64_t PacketsSent() const { return packetsSent_; }
+    std::uint64_t PacketsReceived() const { return packetsReceived_; }
     int ConnectedPlayerCount() const;
 
     // Maps a remote peer slot (0..3, != localSlot_) to a local clone slot index (0..2).
@@ -270,6 +272,8 @@ private:
     std::uint64_t lastHeartbeatMs_ = 0;
     std::uint64_t lastWorldSendMs_ = 0;
     std::uint64_t lastJoinSendMs_ = 0;
+    std::uint64_t packetsSent_ = 0;
+    std::uint64_t packetsReceived_ = 0;
 
     std::array<PeerInfo, kMaxPlayers> peers_{};
     std::array<PeerInterpolator, kMaxPlayers> interps_{};

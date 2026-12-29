@@ -63,6 +63,7 @@ jobs:
           Copy-Item 'Install-GTAVI-P2P-Coop.cmd' "$stage/Install-GTAVI-P2P-Coop.cmd"
           Copy-Item 'scripts/install-p2p.ps1' "$stage/scripts/install-p2p.ps1"
           Copy-Item 'Configure-P2P.ps1' "$stage/Configure-P2P.ps1"
+          Copy-Item 'Allow-P2P-Firewall.cmd' "$stage/Allow-P2P-Firewall.cmd"
           Copy-Item 'Play-Coop-P2P.cmd' "$stage/Play-Coop-P2P.cmd"
           Copy-Item 'docs/P2P-COOP.md' "$stage/docs/P2P-COOP.md"
           Copy-Item 'LICENSE' "$stage/LICENSE"

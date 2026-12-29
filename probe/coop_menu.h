@@ -132,6 +132,7 @@ struct View {
     std::string p2pEndpoint = "127.0.0.1:7777";
     std::string p2pPlayerName = "Player";
     std::string p2pInviteCode;
+    std::string p2pTraffic;
     bool p2pHasMultipleIps = false;
     std::string p2pLastError;
     std::vector<P2PPeerRow> p2pPeers;
@@ -156,6 +157,7 @@ struct View {
             p2pIsHost == other.p2pIsHost && p2pConnected == other.p2pConnected &&
             p2pSyncWorld == other.p2pSyncWorld && p2pEndpoint == other.p2pEndpoint &&
             p2pPlayerName == other.p2pPlayerName && p2pInviteCode == other.p2pInviteCode &&
+            p2pTraffic == other.p2pTraffic &&
             p2pHasMultipleIps == other.p2pHasMultipleIps && p2pLastError == other.p2pLastError &&
             p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
             p2pDiscovered == other.p2pDiscovered;
@@ -308,6 +310,9 @@ public:
         p2p.Section("Player: " + view.p2pPlayerName + " | Target: " + view.p2pEndpoint);
         if (!view.p2pLastError.empty()) {
             p2p.Section("Last error: " + view.p2pLastError);
+        }
+        if (!view.p2pTraffic.empty()) {
+            p2p.Section(view.p2pTraffic);
         }
         if (!view.p2pActive) {
             Button(p2p, "Host P2P Session", {Operation::P2PHost})

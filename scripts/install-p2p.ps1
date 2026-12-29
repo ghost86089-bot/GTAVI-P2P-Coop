@@ -158,9 +158,11 @@ try {
         }
     }
 
-    $cfgSrc = Join-Path $pkgRoot 'Configure-P2P.ps1'
-    if (Test-Path -LiteralPath $cfgSrc -PathType Leaf) {
-        Copy-Item -LiteralPath $cfgSrc -Destination (Join-Path $modsRoot 'Configure-P2P.ps1') -Force
+    foreach ($helper in @('Configure-P2P.ps1', 'Allow-P2P-Firewall.cmd')) {
+        $hSrc = Join-Path $pkgRoot $helper
+        if (Test-Path -LiteralPath $hSrc -PathType Leaf) {
+            Copy-Item -LiteralPath $hSrc -Destination (Join-Path $modsRoot $helper) -Force
+        }
     }
 
     Write-Host ""
@@ -169,6 +171,13 @@ try {
     Write-Host ""
 
     if (-not $Silent) {
+        $fwNow = Read-Host "Allow UDP port 7777 in Windows Firewall so your brother/friends can connect? [Y/n]"
+        if (-not $fwNow -or $fwNow -match '^[Yy]') {
+            $fwScript = Join-Path $modsRoot 'Allow-P2P-Firewall.cmd'
+            if (Test-Path -LiteralPath $fwScript -PathType Leaf) {
+                Start-Process -FilePath $fwScript -Verb RunAs -Wait -ErrorAction SilentlyContinue
+            }
+        }
         $setupNow = Read-Host "Configure your P2P Name / Host / Join settings now? [Y/n]"
         if (-not $setupNow -or $setupNow -match '^[Yy]') {
             $cfgScript = Join-Path $modsRoot 'Configure-P2P.ps1'

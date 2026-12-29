@@ -449,6 +449,16 @@ std::vector<std::string> GetLocalIpv4Addresses() {
         }
     }
     if (started) WSACleanup();
+    // Sort: primary LAN (192.168.x, 10.x) and VPN (26.x Radmin, 100.64-127.x Tailscale) before virtual switches (172.16-31.x).
+    auto priority = [](const std::string& ip) -> int {
+        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) return 0;
+        if (ip.rfind("26.", 0) == 0 || ip.rfind("100.", 0) == 0) return 1;
+        if (ip.rfind("172.", 0) == 0) return 3;
+        return 2;
+    };
+    std::stable_sort(out.begin(), out.end(), [&](const std::string& a, const std::string& b) {
+        return priority(a) < priority(b);
+    });
     if (out.empty()) out.push_back("127.0.0.1");
     return out;
 }
@@ -615,6 +625,8 @@ void Session::ResetState() {
     lastHeartbeatMs_ = 0;
     lastWorldSendMs_ = 0;
     lastJoinSendMs_ = 0;
+    packetsSent_ = 0;
+    packetsReceived_ = 0;
     for (int i = 0; i < kMaxPlayers; ++i) {
         peers_[i] = {};
         peers_[i].slot = static_cast<std::uint8_t>(i);
@@ -777,15 +789,19 @@ int Session::CloneSlotToPeerSlot(std::size_t cloneSlot) const {
 
 void Session::SendToHost(const std::uint8_t* data, std::size_t len) {
     if (!impl_ || impl_->sock == INVALID_SOCKET) return;
-    sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-           reinterpret_cast<const sockaddr*>(&impl_->hostAddr), sizeof(impl_->hostAddr));
+    if (sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+               reinterpret_cast<const sockaddr*>(&impl_->hostAddr), sizeof(impl_->hostAddr)) > 0) {
+        ++packetsSent_;
+    }
 }
 
 void Session::SendToPeer(int slot, const std::uint8_t* data, std::size_t len) {
     if (!impl_ || impl_->sock == INVALID_SOCKET) return;
     if (slot < 0 || slot >= kMaxPlayers || !impl_->hasPeerAddr[slot]) return;
-    sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-           reinterpret_cast<const sockaddr*>(&impl_->peerAddrs[slot]), sizeof(impl_->peerAddrs[slot]));
+    if (sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+               reinterpret_cast<const sockaddr*>(&impl_->peerAddrs[slot]), sizeof(impl_->peerAddrs[slot])) > 0) {
+        ++packetsSent_;
+    }
 }
 
 void Session::RelayToOthers(const std::uint8_t* data, std::size_t len, int excludeSlot) {
@@ -964,13 +980,14 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
         return;
     }
 
-    // Client mode: only accept packets from the configured host endpoint.
-    if (!same_endpoint(from, impl_->hostAddr)) return;
-
+    // Client mode: while connecting, accept handshake reply from the host port even if Windows
+    // replied via another local interface (e.g. multi-homed LAN + Radmin VPN), then lock endpoint.
     if (state_ == ConnectionState::Connecting) {
+        if (from.sin_port != impl_->hostAddr.sin_port) return;
         if (type == PacketType::JoinAccept) {
             std::uint8_t slot = 0;
             if (!r.u8(slot) || slot == 0 || slot >= kMaxPlayers) return;
+            impl_->hostAddr = from;
             sessionId_ = pktSession;
             localSlot_ = slot;
             state_ = ConnectionState::Connected;
@@ -991,6 +1008,8 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
         }
         return;
     }
+
+    if (!same_endpoint(from, impl_->hostAddr)) return;
 
     if (state_ != ConnectionState::Connected || pktSession != sessionId_) return;
     peers_[0].lastSeenMs = nowMs;
@@ -1099,6 +1118,7 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
         const int n = recvfrom(impl_->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
                                reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n <= 0) break;
+        ++packetsReceived_;
         HandlePacket(buf, static_cast<std::size_t>(n), &from, fromLen, nowMs);
         if (state_ == ConnectionState::Disconnected) return;
     }
