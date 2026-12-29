@@ -621,8 +621,22 @@ bool set_demo_target(std::size_t target) {
 }
 
 std::filesystem::path coop_ini_path() {
-    const auto* dir = _wgetenv(L"VICTORY_SCRIPTHOOK_DIR");
-    return std::filesystem::path(dir && *dir ? dir : L".") / "shvi" / "coop.ini";
+    std::error_code ec;
+    if (const auto* dir = _wgetenv(L"VICTORY_SCRIPTHOOK_DIR"); dir && *dir) {
+        return std::filesystem::path(dir) / "shvi" / "coop.ini";
+    }
+    const auto pluginDir = coop_input::PluginDirectory();
+    if (!pluginDir.empty()) {
+        const auto besidePlugin = pluginDir / "coop.ini";
+        if (std::filesystem::exists(besidePlugin, ec)) return besidePlugin;
+        const auto parentDir = pluginDir.parent_path() / "coop.ini";
+        if (std::filesystem::exists(parentDir, ec)) return parentDir;
+    }
+    const auto localShvi = std::filesystem::path("shvi") / "coop.ini";
+    if (std::filesystem::exists(localShvi, ec)) return localShvi;
+    const auto localRoot = std::filesystem::path("coop.ini");
+    if (std::filesystem::exists(localRoot, ec)) return localRoot;
+    return !pluginDir.empty() ? (pluginDir / "coop.ini") : localShvi;
 }
 
 // Locate the last assignment so saving can leave other keys and inline comments intact.
@@ -712,14 +726,12 @@ coop_p2p::Config load_p2p_config(const std::filesystem::path& path) {
 }
 
 void init_paths() {
-    const char* dir = std::getenv("VICTORY_SCRIPTHOOK_DIR");
-    std::string base = (dir && dir[0]) ? (std::string(dir) + "\\shvi\\") : std::string("shvi\\");
-    g_statusPath = base + "probe_status.txt";
-    if (auto* marker = std::fopen((base + "overlay.off").c_str(), "rb")) {
+    const auto baseDir = coop_ini_path().parent_path();
+    g_statusPath = (baseDir / "probe_status.txt").string();
+    if (auto* marker = std::fopen((baseDir / "overlay.off").string().c_str(), "rb")) {
         g_overlayDisabled = true;
         std::fclose(marker);
     }
-
 }
 
 void set_status(const char* text) {
@@ -4966,7 +4978,7 @@ void run(void*) {
             const auto build_view = [&] {
                 coop_menu::View view{};
                 view.protagonist = hostRouting ? device_label(primaryPad) :
-                    primaryPad == InputDevice::None ? "LARP input" : device_label(primaryPad);
+                    primaryPad == InputDevice::None ? "Native input" : device_label(primaryPad);
                 if (hostRouting) {
                     if (protagonistDevice == InputDevice::None) view.protagonist = "Auto - " + view.protagonist;
                     else if (!is_device_available(primaryPad, padConnected, winmmPads)) view.protagonist += " - disconnected";

@@ -69,6 +69,18 @@ void Bridge::SetPassengerCombat(bool active) const {
     if (page_) static_cast<Page*>(page_)->passengerCombat.store(active ? 1u : 0u, std::memory_order_release);
 }
 
+std::filesystem::path PluginDirectory() {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&PluginDirectory), &mod) || !mod) {
+        return {};
+    }
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(mod, path, static_cast<DWORD>(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return {};
+    return std::filesystem::path(path).parent_path();
+}
+
 std::filesystem::path PreferencesPath() {
     if (const auto* data = _wgetenv(L"LARP_DATA_DIR"); data && *data) {
         return std::filesystem::path(data) / "coop-input.cfg";

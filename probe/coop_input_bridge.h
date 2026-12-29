@@ -27,6 +27,7 @@ private:
     void* page_ = nullptr;
 };
 
+std::filesystem::path PluginDirectory();
 std::filesystem::path PreferencesPath();
 bool SavePreferences(const std::filesystem::path& path, const std::string& contents);
 bool GameHasFocus();

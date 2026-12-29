@@ -8,9 +8,21 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$iniPath = Join-Path $PSScriptRoot 'runtime\shvi\coop.ini'
-if (-not (Test-Path -LiteralPath $iniPath)) {
-    throw "Could not find $iniPath"
+$iniPath = $null
+foreach ($candidate in @(
+    (Join-Path $PSScriptRoot 'coop.ini'),
+    (Join-Path $PSScriptRoot 'plugins\coop.ini'),
+    (Join-Path $PSScriptRoot 'runtime\shvi\coop.ini')
+)) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $iniPath = $candidate
+        break
+    }
+}
+if (-not $iniPath) {
+    $iniPath = Join-Path $PSScriptRoot 'runtime\shvi\coop.ini'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $iniPath) | Out-Null
+    Set-Content -LiteralPath $iniPath -Value "" -NoNewline
 }
 
 function Set-IniKey {
