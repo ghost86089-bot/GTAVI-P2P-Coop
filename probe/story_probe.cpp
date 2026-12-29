@@ -4142,6 +4142,8 @@ void run(void*) {
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
     coop_p2p::Config p2pConfig = load_p2p_config(coopIni);
     coop_p2p::Session p2pSession;
+    p2pSession.SetLogCallback([api](const std::string& msg) { api->log(msg.c_str()); });
+    coop_p2p::PlayerState p2pLastLocalState{};
     std::vector<std::string> p2pLocalIps;
     std::size_t p2pInviteIpIndex = 0;
     bool p2pAutoStarted = false;
@@ -4637,6 +4639,12 @@ void run(void*) {
             coopCam.nextAttemptMs = 0;
             cloneHealthSamples = {};
             suppressCrimeUntil = 0;
+            if (p2pLanScanning && !p2pSession.IsActive()) {
+                p2pSession.PollLanScan(tNow);
+            }
+            if (p2pSession.IsActive()) {
+                p2pSession.Poll(tNow, p2pLastLocalState, p2pConfig.tickHz);
+            }
             continue;
         }
 
@@ -5028,8 +5036,11 @@ void run(void*) {
                     const auto tx = p2pSession.PacketsSent();
                     const auto rx = p2pSession.PacketsReceived();
                     view.p2pTraffic = "UDP Packets: TX " + std::to_string(tx) + " / RX " + std::to_string(rx);
+                    if (const int wsa = p2pSession.LastSocketError(); wsa != 0) {
+                        view.p2pTraffic += " (WSA " + std::to_string(wsa) + ")";
+                    }
                     if (p2pSession.IsClient() && !p2pSession.IsConnected() && tx >= 3 && rx == 0) {
-                        view.p2pTraffic += " (No reply: allow UDP " + std::to_string(p2pConfig.port) + " in Host Firewall)";
+                        view.p2pTraffic += " - No reply (check Host Firewall/Radmin)";
                     }
                 }
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
@@ -6397,6 +6408,7 @@ void run(void*) {
             }
             p2pPrevLocalShooting = localShooting;
 
+            p2pLastLocalState = localState;
             p2pSession.Poll(tNow, localState, p2pConfig.tickHz);
 
             if (p2pSession.IsHost() && p2pConfig.syncWorld) {

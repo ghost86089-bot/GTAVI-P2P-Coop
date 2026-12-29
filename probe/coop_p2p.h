@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -216,6 +217,8 @@ public:
     const std::string& LastError() const { return lastError_; }
     std::uint64_t PacketsSent() const { return packetsSent_; }
     std::uint64_t PacketsReceived() const { return packetsReceived_; }
+    int LastSocketError() const { return lastSocketError_; }
+    void SetLogCallback(std::function<void(const std::string&)> cb) { logCallback_ = std::move(cb); }
     int ConnectedPlayerCount() const;
 
     // Maps a remote peer slot (0..3, != localSlot_) to a local clone slot index (0..2).
@@ -274,6 +277,10 @@ private:
     std::uint64_t lastJoinSendMs_ = 0;
     std::uint64_t packetsSent_ = 0;
     std::uint64_t packetsReceived_ = 0;
+    int lastSocketError_ = 0;
+    std::function<void(const std::string&)> logCallback_;
+    std::string lastLogThrottle_;
+    std::uint64_t lastJoinLogMs_ = 0;
 
     std::array<PeerInfo, kMaxPlayers> peers_{};
     std::array<PeerInterpolator, kMaxPlayers> interps_{};
@@ -288,6 +295,7 @@ private:
     std::uint64_t lastScanBroadcastMs_ = 0;
 
     void ResetState();
+    void Log(const std::string& msg) const;
     void HandlePacket(const std::uint8_t* data, std::size_t len, const void* senderAddr, int senderAddrLen, std::uint64_t nowMs);
     void SendRosterToAll();
     void RelayToOthers(const std::uint8_t* data, std::size_t len, int excludeSlot);

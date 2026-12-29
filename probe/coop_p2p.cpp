@@ -8,6 +8,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <cmath>
@@ -177,6 +178,21 @@ bool same_endpoint(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_family == b.sin_family &&
            a.sin_port == b.sin_port &&
            a.sin_addr.s_addr == b.sin_addr.s_addr;
+}
+
+std::string endpoint_to_string(const sockaddr_in& addr) {
+    char ipBuf[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &addr.sin_addr, ipBuf, sizeof(ipBuf))) return "unknown";
+    return std::string(ipBuf) + ":" + std::to_string(ntohs(addr.sin_port));
+}
+
+// Disable Windows WSAECONNRESET (10054) ICMP Port Unreachable error on UDP sockets
+// so a single unreachable peer never breaks recvfrom() for other peers.
+void disable_udp_connreset(SOCKET s) {
+    BOOL newBehavior = FALSE;
+    DWORD bytesReturned = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+             nullptr, 0, &bytesReturned, nullptr, nullptr);
 }
 
 std::string sanitize_name(std::string_view raw) {
@@ -627,6 +643,8 @@ void Session::ResetState() {
     lastJoinSendMs_ = 0;
     packetsSent_ = 0;
     packetsReceived_ = 0;
+    lastSocketError_ = 0;
+    lastJoinLogMs_ = 0;
     for (int i = 0; i < kMaxPlayers; ++i) {
         peers_[i] = {};
         peers_[i].slot = static_cast<std::uint8_t>(i);
@@ -639,6 +657,10 @@ void Session::ResetState() {
     pendingWorld_.reset();
 }
 
+void Session::Log(const std::string& msg) const {
+    if (logCallback_) logCallback_(msg);
+}
+
 bool Session::StartHost(std::uint16_t port, std::string_view playerName, std::uint64_t nowMs) {
     Stop();
     if (!impl_->EnsureWsa()) {
@@ -647,20 +669,24 @@ bool Session::StartHost(std::uint16_t port, std::string_view playerName, std::ui
     }
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
-        lastError_ = "Failed to create UDP socket";
+        lastSocketError_ = WSAGetLastError();
+        lastError_ = "Failed to create UDP socket (WSA " + std::to_string(lastSocketError_) + ")";
         return false;
     }
     u_long nonBlocking = 1;
     ioctlsocket(s, FIONBIO, &nonBlocking);
-    int reuse = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    disable_udp_connreset(s);
+    int exclusive = 1;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(port);
     if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        lastError_ = "Failed to bind UDP port " + std::to_string(port);
+        lastSocketError_ = WSAGetLastError();
+        lastError_ = "Failed to bind UDP port " + std::to_string(port) + " (WSA " + std::to_string(lastSocketError_) + ")";
+        Log("p2p: ERROR " + lastError_);
         closesocket(s);
         return false;
     }
@@ -684,6 +710,7 @@ bool Session::StartHost(std::uint16_t port, std::string_view playerName, std::ui
     peers_[0].name = localName_;
     peers_[0].pingMs = 0;
     peers_[0].lastSeenMs = nowMs;
+    Log("p2p: HOST bound UDP 0.0.0.0:" + std::to_string(boundPort_) + " session=" + std::to_string(sessionId_));
     return true;
 }
 
@@ -712,18 +739,21 @@ bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::stri
 
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
-        lastError_ = "Failed to create UDP socket";
+        lastSocketError_ = WSAGetLastError();
+        lastError_ = "Failed to create UDP socket (WSA " + std::to_string(lastSocketError_) + ")";
         return false;
     }
     u_long nonBlocking = 1;
     ioctlsocket(s, FIONBIO, &nonBlocking);
+    disable_udp_connreset(s);
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
     bindAddr.sin_addr.s_addr = INADDR_ANY;
     bindAddr.sin_port = 0;
     if (bind(s, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
-        lastError_ = "Failed to bind client UDP socket";
+        lastSocketError_ = WSAGetLastError();
+        lastError_ = "Failed to bind client UDP socket (WSA " + std::to_string(lastSocketError_) + ")";
         closesocket(s);
         return false;
     }
@@ -748,6 +778,7 @@ bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::stri
     w.str24(localName_);
     SendToHost(w.buf.data(), w.buf.size());
     lastJoinSendMs_ = nowMs;
+    Log("p2p: CLIENT connecting to " + endpoint_to_string(impl_->hostAddr) + " from local port " + std::to_string(boundPort_));
     return true;
 }
 
@@ -789,18 +820,24 @@ int Session::CloneSlotToPeerSlot(std::size_t cloneSlot) const {
 
 void Session::SendToHost(const std::uint8_t* data, std::size_t len) {
     if (!impl_ || impl_->sock == INVALID_SOCKET) return;
-    if (sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-               reinterpret_cast<const sockaddr*>(&impl_->hostAddr), sizeof(impl_->hostAddr)) > 0) {
+    const int sent = sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                            reinterpret_cast<const sockaddr*>(&impl_->hostAddr), sizeof(impl_->hostAddr));
+    if (sent > 0) {
         ++packetsSent_;
+    } else {
+        lastSocketError_ = WSAGetLastError();
     }
 }
 
 void Session::SendToPeer(int slot, const std::uint8_t* data, std::size_t len) {
     if (!impl_ || impl_->sock == INVALID_SOCKET) return;
     if (slot < 0 || slot >= kMaxPlayers || !impl_->hasPeerAddr[slot]) return;
-    if (sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-               reinterpret_cast<const sockaddr*>(&impl_->peerAddrs[slot]), sizeof(impl_->peerAddrs[slot])) > 0) {
+    const int sent = sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                            reinterpret_cast<const sockaddr*>(&impl_->peerAddrs[slot]), sizeof(impl_->peerAddrs[slot]));
+    if (sent > 0) {
         ++packetsSent_;
+    } else {
+        lastSocketError_ = WSAGetLastError();
     }
 }
 
@@ -890,6 +927,8 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
             acc.u8(static_cast<std::uint8_t>(assignedSlot));
             SendToPeer(assignedSlot, acc.buf.data(), acc.buf.size());
             SendRosterToAll();
+            Log("p2p: HOST accepted '" + name + "' as P" + std::to_string(assignedSlot + 1) +
+                " from " + endpoint_to_string(from));
             return;
         }
 
@@ -999,6 +1038,8 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
             peers_[localSlot_].name = localName_;
             peers_[localSlot_].lastSeenMs = nowMs;
             lastError_.clear();
+            Log("p2p: CLIENT connected as P" + std::to_string(localSlot_ + 1) +
+                " to host " + endpoint_to_string(from));
             return;
         }
         if (type == PacketType::JoinReject) {
@@ -1117,7 +1158,13 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
         int fromLen = sizeof(from);
         const int n = recvfrom(impl_->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
                                reinterpret_cast<sockaddr*>(&from), &fromLen);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n == SOCKET_ERROR) {
+                const int err = WSAGetLastError();
+                if (err != WSAEWOULDBLOCK) lastSocketError_ = err;
+            }
+            break;
+        }
         ++packetsReceived_;
         HandlePacket(buf, static_cast<std::size_t>(n), &from, fromLen, nowMs);
         if (state_ == ConnectionState::Disconnected) return;
@@ -1131,6 +1178,12 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
             w.str24(localName_);
             SendToHost(w.buf.data(), w.buf.size());
             lastJoinSendMs_ = nowMs;
+            if (nowMs - lastJoinLogMs_ >= 5000) {
+                lastJoinLogMs_ = nowMs;
+                Log("p2p: CLIENT waiting for JoinAccept from " + endpoint_to_string(impl_->hostAddr) +
+                    " (tx=" + std::to_string(packetsSent_) + " rx=" + std::to_string(packetsReceived_) +
+                    " wsa=" + std::to_string(lastSocketError_) + ")");
+            }
         }
         return;
     }
@@ -1278,6 +1331,7 @@ void Session::StartLanScan(std::uint16_t port, std::uint64_t nowMs) {
     ioctlsocket(s, FIONBIO, &nonBlocking);
     int broadcast = 1;
     setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast), sizeof(broadcast));
+    disable_udp_connreset(s);
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
