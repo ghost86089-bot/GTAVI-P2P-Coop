@@ -17,6 +17,9 @@ target_include_directories(story_probe PRIVATE
 target_link_libraries(story_probe PRIVATE user32 ws2_32)
 set_target_properties(story_probe PROPERTIES SUFFIX ".asi")
 
+add_library(p2p_loader SHARED p2p_loader.cpp)
+target_compile_features(p2p_loader PRIVATE cxx_std_17)
+
 option(LARP_BUILD_SHVI_CAMERA_CORE "Build ScriptHook VI with scoped co-op camera creation" OFF)
 if(LARP_BUILD_SHVI_CAMERA_CORE)
     include(coop_camera_core.cmake)

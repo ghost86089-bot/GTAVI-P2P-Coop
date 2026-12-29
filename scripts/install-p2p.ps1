@@ -6,18 +6,14 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Resolve-SuspectModsDir {
-    # Exact resolution order matching Suspect Launcher (home/place.rs):
-    # 1. SUSPECT_HOME env var
     if ($env:SUSPECT_HOME -and (Test-Path -LiteralPath $env:SUSPECT_HOME -PathType Container)) {
         return (Join-Path $env:SUSPECT_HOME 'mods')
     }
-    # 2. VICTORY_SUSPECT_HOME env var (pre-3.0)
     if ($env:VICTORY_SUSPECT_HOME -and (Test-Path -LiteralPath $env:VICTORY_SUSPECT_HOME -PathType Container)) {
         return (Join-Path $env:VICTORY_SUSPECT_HOME 'mods')
     }
     if ($env:LOCALAPPDATA) {
         $suspectRoot = Join-Path $env:LOCALAPPDATA 'Suspect'
-        # 3. Custom data folder chosen in Suspect Launcher (home.txt)
         $homeTxt = Join-Path $suspectRoot 'home.txt'
         if (Test-Path -LiteralPath $homeTxt -PathType Leaf) {
             $chosen = (Get-Content -LiteralPath $homeTxt -TotalCount 1 -ErrorAction SilentlyContinue)
@@ -28,11 +24,9 @@ function Resolve-SuspectModsDir {
                 }
             }
         }
-        # 4. Default Suspect 3.0+ folder
         if (Test-Path -LiteralPath $suspectRoot -PathType Container) {
             return (Join-Path $suspectRoot 'mods')
         }
-        # 5. Legacy Suspect 2.x folder (VIctorySuspect)
         $legacyRoot = Join-Path $env:LOCALAPPDATA 'VIctorySuspect'
         if (Test-Path -LiteralPath $legacyRoot -PathType Container) {
             return (Join-Path $legacyRoot 'mods')
@@ -52,24 +46,30 @@ function Find-FirstFile {
 try {
     $pkgRoot = Split-Path -Parent $PSScriptRoot
 
+    $loaderSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'p2p_loader.dll'),
+        (Join-Path $pkgRoot 'plugin\Release\p2p_loader.dll')
+    )
     $coreSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'shvi\shvi_core.dll'),
         (Join-Path $pkgRoot 'shvi_core.dll'),
         (Join-Path $pkgRoot 'runtime\shvi\shvi_core.dll'),
         (Join-Path $pkgRoot 'plugin\shvi\Release\shvi_core.dll')
     )
     $asiSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'shvi\plugins\story_probe.asi'),
         (Join-Path $pkgRoot 'plugins\story_probe.asi'),
-        (Join-Path $pkgRoot 'mod\story_probe.asi'),
         (Join-Path $pkgRoot 'runtime\shvi\plugins\story_probe.asi'),
         (Join-Path $pkgRoot 'plugin\Release\story_probe.asi')
     )
     $nativesSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'shvi\natives\1794606036.json'),
         (Join-Path $pkgRoot 'natives\1794606036.json'),
         (Join-Path $pkgRoot 'runtime\shvi\natives\1794606036.json')
     )
     $iniSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'shvi\coop.ini'),
         (Join-Path $pkgRoot 'coop.ini'),
-        (Join-Path $pkgRoot 'mod\coop.ini'),
         (Join-Path $pkgRoot 'runtime\shvi\coop.ini')
     )
 
@@ -78,8 +78,8 @@ try {
     Write-Host "=====================================================" -ForegroundColor Cyan
     Write-Host ""
 
-    if (-not $coreSource -or -not $asiSource) {
-        throw "Missing compiled mod files (shvi_core.dll / plugins\story_probe.asi). Make sure you extracted the FULL GTAVI-P2P-Coop-Windows-x64.zip before running this installer!"
+    if (-not $loaderSource -or -not $coreSource -or -not $asiSource) {
+        throw "Missing compiled mod files (p2p_loader.dll / shvi\shvi_core.dll / shvi\plugins\story_probe.asi). Extract the full GTAVI-P2P-Coop-Windows-x64.zip before running this installer!"
     }
 
     if (-not $TargetDir) {
@@ -91,7 +91,6 @@ try {
     }
 
     if (-not $TargetDir) {
-        Write-Host "Suspect Launcher was not found in %LOCALAPPDATA%\Suspect or %LOCALAPPDATA%\VIctorySuspect." -ForegroundColor Yellow
         try {
             Add-Type -AssemblyName System.Windows.Forms | Out-Null
             $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -109,26 +108,31 @@ try {
     $TargetDir = $TargetDir.Trim().Trim('"')
     if (-not $TargetDir) { throw "No destination folder selected." }
 
-    # Resolve target layout cleanly:
-    $baseDir = $TargetDir
-    if (Test-Path -LiteralPath (Join-Path $TargetDir 'runtime\shvi') -PathType Container) {
-        $baseDir = Join-Path $TargetDir 'runtime\shvi'
-    } elseif ((Split-Path -Leaf $TargetDir) -ine 'mods' -and (Test-Path -LiteralPath (Join-Path $TargetDir 'mods') -PathType Container)) {
-        $baseDir = Join-Path $TargetDir 'mods'
+    $modsRoot = $TargetDir
+    if ((Split-Path -Leaf $TargetDir) -ine 'mods' -and (Test-Path -LiteralPath (Join-Path $TargetDir 'mods') -PathType Container)) {
+        $modsRoot = Join-Path $TargetDir 'mods'
     }
 
-    $pluginDir = Join-Path $baseDir 'plugins'
-    $nativesDir = Join-Path $baseDir 'natives'
-    New-Item -ItemType Directory -Force -Path $baseDir, $pluginDir, $nativesDir | Out-Null
+    $shviDir = Join-Path $modsRoot 'shvi'
+    $pluginDir = Join-Path $shviDir 'plugins'
+    $nativesDir = Join-Path $shviDir 'natives'
+    New-Item -ItemType Directory -Force -Path $modsRoot, $shviDir, $pluginDir, $nativesDir | Out-Null
 
-    # Remove any stray top-level story_probe.asi in mods\ so Suspect does not double-load it.
-    $strayAsi = Join-Path $baseDir 'story_probe.asi'
-    if (Test-Path -LiteralPath $strayAsi -PathType Leaf) {
-        Remove-Item -LiteralPath $strayAsi -Force
-        Write-Host "[CLEAN] Removed stray top-level $strayAsi" -ForegroundColor Yellow
+    # Clean up any old top-level shvi_core.dll / story_probe.asi from earlier installs so Suspect only loads p2p_loader.dll.
+    foreach ($old in @('shvi_core.dll', 'story_probe.asi')) {
+        $oldPath = Join-Path $modsRoot $old
+        if (Test-Path -LiteralPath $oldPath -PathType Leaf) {
+            Remove-Item -LiteralPath $oldPath -Force
+            Write-Host "[CLEAN] Removed old top-level $oldPath" -ForegroundColor Yellow
+        }
     }
 
-    $coreDest = Join-Path $baseDir 'shvi_core.dll'
+    $loaderDest = Join-Path $modsRoot 'p2p_loader.dll'
+    Copy-Item -LiteralPath $loaderSource -Destination $loaderDest -Force
+    Unblock-File -LiteralPath $loaderDest -ErrorAction SilentlyContinue
+    Write-Host "[OK] Installed universal loader   -> $loaderDest" -ForegroundColor Green
+
+    $coreDest = Join-Path $shviDir 'shvi_core.dll'
     Copy-Item -LiteralPath $coreSource -Destination $coreDest -Force
     Unblock-File -LiteralPath $coreDest -ErrorAction SilentlyContinue
     Write-Host "[OK] Installed ScriptHook VI core -> $coreDest" -ForegroundColor Green
@@ -144,46 +148,30 @@ try {
         Write-Host "[OK] Installed GTA VI NativeDB    -> $nativesDest" -ForegroundColor Green
     }
 
-    $iniDest = Join-Path $baseDir 'coop.ini'
+    $iniDest = Join-Path $shviDir 'coop.ini'
     if ($iniSource) {
         if (-not (Test-Path -LiteralPath $iniDest -PathType Leaf)) {
             Copy-Item -LiteralPath $iniSource -Destination $iniDest -Force
             Write-Host "[OK] Installed config             -> $iniDest" -ForegroundColor Green
         } else {
-            $existing = Get-Content -LiteralPath $iniDest -Raw
-            if ($existing -notmatch '(?m)^\s*p2p_mode\s*=') {
-                $p2pBlock = @"
-
-# Peer-to-Peer (P2P) 2-4 Players Co-Op Settings (UDP)
-p2p_mode = off
-p2p_host = 127.0.0.1
-p2p_port = 7777
-p2p_name = Player
-p2p_sync_world = on
-p2p_tick_hz = 30
-"@
-                Add-Content -LiteralPath $iniDest -Value $p2pBlock
-                Write-Host "[OK] Added P2P settings           -> $iniDest" -ForegroundColor Green
-            } else {
-                Write-Host "[OK] Kept existing config         -> $iniDest" -ForegroundColor Green
-            }
+            Write-Host "[OK] Kept existing config         -> $iniDest" -ForegroundColor Green
         }
     }
 
     $cfgSrc = Join-Path $pkgRoot 'Configure-P2P.ps1'
     if (Test-Path -LiteralPath $cfgSrc -PathType Leaf) {
-        Copy-Item -LiteralPath $cfgSrc -Destination (Join-Path $baseDir 'Configure-P2P.ps1') -Force
+        Copy-Item -LiteralPath $cfgSrc -Destination (Join-Path $modsRoot 'Configure-P2P.ps1') -Force
     }
 
     Write-Host ""
     Write-Host "SUCCESS! GTAVI-P2P-Coop is installed into Suspect Launcher!" -ForegroundColor Green
-    Write-Host "  Folder: $baseDir"
+    Write-Host "  Folder: $modsRoot"
     Write-Host ""
 
     if (-not $Silent) {
         $setupNow = Read-Host "Configure your P2P Name / Host / Join settings now? [Y/n]"
         if (-not $setupNow -or $setupNow -match '^[Yy]') {
-            $cfgScript = Join-Path $baseDir 'Configure-P2P.ps1'
+            $cfgScript = Join-Path $modsRoot 'Configure-P2P.ps1'
             if (Test-Path -LiteralPath $cfgScript -PathType Leaf) {
                 & $cfgScript
             }

@@ -10,6 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $iniPath = $null
 foreach ($candidate in @(
+    (Join-Path $PSScriptRoot 'shvi\coop.ini'),
     (Join-Path $PSScriptRoot 'coop.ini'),
     (Join-Path $PSScriptRoot 'plugins\coop.ini'),
     (Join-Path $PSScriptRoot 'runtime\shvi\coop.ini')
