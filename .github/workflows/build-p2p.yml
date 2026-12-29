@@ -1,0 +1,61 @@
+name: Build 4PlayersCoop P2P Plugin
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-plugin:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch ScriptHook VI SDK and C++ deps (from v2.1.0 Corresponding Source)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path source | Out-Null
+          curl.exe -fL 'https://github.com/vyksav/4PlayersCoop/releases/download/v2.1.0/4PlayersCoop-v2.1.0-Corresponding-Source.zip' -o core.zip
+          $hash = (Get-FileHash core.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '4bd66043054d1ea26b29b0b51188882f9733733757c92af1c1efeb05bbabcf31') {
+            throw "Core source SHA-256 mismatch: $hash"
+          }
+          tar.exe -xf core.zip source/scripthook-vi source/minhook source/imgui source/zycore source/zydis
+
+      - name: Configure CMake (x64)
+        shell: pwsh
+        run: |
+          $work = $PWD.Path
+          cmake -S probe -B plugin -A x64 `
+            "-DSHVI_SOURCE_DIR=$work/source/scripthook-vi" `
+            -DLARP_BUILD_SHVI_CAMERA_CORE=OFF
+
+      - name: Build story_probe.asi and regression tests
+        shell: pwsh
+        run: |
+          cmake --build plugin --config Release --target story_probe coop_regression p2p_regression
+
+      - name: Run P2P and Co-op regression tests
+        shell: pwsh
+        run: |
+          ctest --test-dir plugin -C Release --output-on-failure
+
+      - name: Package P2P overlay archive
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD.Path 'dist/4PlayersCoop-P2P'
+          New-Item -ItemType Directory -Force -Path "$stage/runtime/shvi/plugins", "$stage/docs" | Out-Null
+          Copy-Item 'plugin/Release/story_probe.asi' "$stage/runtime/shvi/plugins/story_probe.asi"
+          Copy-Item 'runtime/shvi/coop.ini' "$stage/runtime/shvi/coop.ini"
+          Copy-Item 'Configure-P2P.ps1' "$stage/Configure-P2P.ps1"
+          Copy-Item 'Play-Coop-P2P.cmd' "$stage/Play-Coop-P2P.cmd"
+          Copy-Item 'docs/P2P-COOP.md' "$stage/docs/P2P-COOP.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath 'dist/4PlayersCoop-P2P-Plugin.zip' -Force
+
+      - name: Upload compiled P2P plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 4PlayersCoop-P2P-Plugin
+          path: dist/4PlayersCoop-P2P-Plugin.zip

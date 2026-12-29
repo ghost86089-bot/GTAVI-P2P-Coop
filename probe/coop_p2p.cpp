@@ -1,0 +1,1227 @@
+#include "coop_p2p.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+
+namespace coop_p2p {
+namespace {
+
+constexpr std::size_t kHeaderSize = 12; // magic(4) + version(2) + type(1) + reserved(1) + sessionId(4)
+constexpr float kTeleportSnapDistSq = 15.0f * 15.0f;
+constexpr std::uint64_t kMaxExtrapMs = 200;
+
+struct Writer {
+    std::vector<std::uint8_t> buf;
+
+    void u8(std::uint8_t v) { buf.push_back(v); }
+    void i8(std::int8_t v) { buf.push_back(static_cast<std::uint8_t>(v)); }
+    void u16(std::uint16_t v) {
+        buf.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    }
+    void i16(std::int16_t v) { u16(static_cast<std::uint16_t>(v)); }
+    void u32(std::uint32_t v) {
+        buf.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+        buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+        buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+    }
+    void i32(std::int32_t v) { u32(static_cast<std::uint32_t>(v)); }
+    void u64(std::uint64_t v) {
+        u32(static_cast<std::uint32_t>(v & 0xFFFFFFFFull));
+        u32(static_cast<std::uint32_t>((v >> 32) & 0xFFFFFFFFull));
+    }
+    void f32(float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u32(bits);
+    }
+    void vec3(const Vec3f& v) { f32(v.x); f32(v.y); f32(v.z); }
+    void str24(std::string_view s) {
+        const std::size_t n = std::min(s.size(), kMaxNameLen);
+        u8(static_cast<std::uint8_t>(n));
+        for (std::size_t i = 0; i < n; ++i) u8(static_cast<std::uint8_t>(s[i]));
+        for (std::size_t i = n; i < kMaxNameLen; ++i) u8(0);
+    }
+    void header(PacketType type, std::uint32_t sessionId) {
+        u32(kProtocolMagic);
+        u16(kProtocolVersion);
+        u8(static_cast<std::uint8_t>(type));
+        u8(0);
+        u32(sessionId);
+    }
+};
+
+struct Reader {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    std::size_t pos = 0;
+
+    bool ok(std::size_t n) const { return pos + n <= size; }
+    bool u8(std::uint8_t& out) {
+        if (!ok(1)) return false;
+        out = data[pos++];
+        return true;
+    }
+    bool i8(std::int8_t& out) {
+        std::uint8_t v = 0;
+        if (!u8(v)) return false;
+        out = static_cast<std::int8_t>(v);
+        return true;
+    }
+    bool u16(std::uint16_t& out) {
+        if (!ok(2)) return false;
+        out = static_cast<std::uint16_t>(data[pos]) |
+              (static_cast<std::uint16_t>(data[pos + 1]) << 8);
+        pos += 2;
+        return true;
+    }
+    bool i16(std::int16_t& out) {
+        std::uint16_t v = 0;
+        if (!u16(v)) return false;
+        out = static_cast<std::int16_t>(v);
+        return true;
+    }
+    bool u32(std::uint32_t& out) {
+        if (!ok(4)) return false;
+        out = static_cast<std::uint32_t>(data[pos]) |
+              (static_cast<std::uint32_t>(data[pos + 1]) << 8) |
+              (static_cast<std::uint32_t>(data[pos + 2]) << 16) |
+              (static_cast<std::uint32_t>(data[pos + 3]) << 24);
+        pos += 4;
+        return true;
+    }
+    bool i32(std::int32_t& out) {
+        std::uint32_t v = 0;
+        if (!u32(v)) return false;
+        out = static_cast<std::int32_t>(v);
+        return true;
+    }
+    bool u64(std::uint64_t& out) {
+        std::uint32_t lo = 0, hi = 0;
+        if (!u32(lo) || !u32(hi)) return false;
+        out = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+        return true;
+    }
+    bool f32(float& out) {
+        std::uint32_t bits = 0;
+        if (!u32(bits)) return false;
+        std::memcpy(&out, &bits, sizeof(out));
+        return std::isfinite(out);
+    }
+    bool vec3(Vec3f& out) { return f32(out.x) && f32(out.y) && f32(out.z); }
+    bool str24(std::string& out) {
+        std::uint8_t n = 0;
+        if (!u8(n) || !ok(kMaxNameLen)) return false;
+        const std::size_t len = std::min<std::size_t>(n, kMaxNameLen);
+        out.assign(reinterpret_cast<const char*>(data + pos), len);
+        pos += kMaxNameLen;
+        return true;
+    }
+    bool header(PacketType& type, std::uint32_t& sessionId) {
+        std::uint32_t magic = 0;
+        std::uint16_t version = 0;
+        std::uint8_t rawType = 0, reserved = 0;
+        if (!u32(magic) || !u16(version) || !u8(rawType) || !u8(reserved) || !u32(sessionId)) {
+            return false;
+        }
+        if (magic != kProtocolMagic || version != kProtocolVersion) return false;
+        type = static_cast<PacketType>(rawType);
+        return true;
+    }
+};
+
+float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+Vec3f lerp_vec3(const Vec3f& a, const Vec3f& b, float t) {
+    return {lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t)};
+}
+
+float wrap_deg_delta(float delta) {
+    while (delta > 180.0f) delta -= 360.0f;
+    while (delta < -180.0f) delta += 360.0f;
+    return delta;
+}
+
+float normalize_deg(float deg) {
+    deg = std::fmod(deg, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
+    return deg;
+}
+
+float lerp_angle_deg(float a, float b, float t) {
+    return normalize_deg(a + wrap_deg_delta(b - a) * t);
+}
+
+float dist_sq(const Vec3f& a, const Vec3f& b) {
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float dz = b.z - a.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+bool same_endpoint(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_family == b.sin_family &&
+           a.sin_port == b.sin_port &&
+           a.sin_addr.s_addr == b.sin_addr.s_addr;
+}
+
+std::string sanitize_name(std::string_view raw) {
+    std::string out;
+    out.reserve(kMaxNameLen);
+    for (char c : raw) {
+        if (out.size() >= kMaxNameLen) break;
+        if (c >= 32 && c <= 126) out.push_back(c);
+    }
+    if (out.empty()) out = "Player";
+    return out;
+}
+
+std::uint32_t generate_session_id() {
+    std::random_device rd;
+    std::uint32_t id = rd();
+    return id ? id : 0x4C4F4341u;
+}
+
+} // namespace
+
+// -----------------------------------------------------------------------------
+// PeerInterpolator
+// -----------------------------------------------------------------------------
+
+void PeerInterpolator::Reset() {
+    hasPrev_ = false;
+    hasCurr_ = false;
+    prev_ = {};
+    curr_ = {};
+    prevMs_ = 0;
+    currMs_ = 0;
+}
+
+void PeerInterpolator::PushSnapshot(const PlayerState& state, std::uint64_t arrivalMs) {
+    if (hasCurr_ && state.sequence != 0 && curr_.sequence != 0 &&
+        static_cast<std::int32_t>(state.sequence - curr_.sequence) <= 0) {
+        return; // Drop out-of-order / duplicate snapshot.
+    }
+    if (!hasCurr_) {
+        curr_ = state;
+        currMs_ = arrivalMs;
+        hasCurr_ = true;
+        return;
+    }
+    // Snap cleanly on large teleports or vehicle state transitions.
+    const bool teleported = dist_sq(curr_.pos, state.pos) > kTeleportSnapDistSq;
+    const bool vehChanged = ((curr_.flags & PlayerFlags::kInVehicle) != (state.flags & PlayerFlags::kInVehicle));
+    if (teleported || vehChanged) {
+        prev_ = state;
+        prevMs_ = arrivalMs;
+        curr_ = state;
+        currMs_ = arrivalMs;
+        hasPrev_ = true;
+        return;
+    }
+    prev_ = curr_;
+    prevMs_ = currMs_;
+    curr_ = state;
+    currMs_ = arrivalMs;
+    hasPrev_ = true;
+}
+
+bool PeerInterpolator::Sample(std::uint64_t nowMs, PlayerState& out) const {
+    if (!hasCurr_) return false;
+    out = curr_;
+
+    if (!hasPrev_ || currMs_ <= prevMs_) {
+        // Pure velocity extrapolation for a single snapshot.
+        const std::uint64_t dtMs = nowMs > currMs_ ? std::min<std::uint64_t>(nowMs - currMs_, kMaxExtrapMs) : 0;
+        const float dt = static_cast<float>(dtMs) * 0.001f;
+        out.pos = {curr_.pos.x + curr_.vel.x * dt, curr_.pos.y + curr_.vel.y * dt, curr_.pos.z + curr_.vel.z * dt};
+        if (curr_.flags & PlayerFlags::kInVehicle) {
+            out.vehPos = {curr_.vehPos.x + curr_.vehVel.x * dt,
+                          curr_.vehPos.y + curr_.vehVel.y * dt,
+                          curr_.vehPos.z + curr_.vehVel.z * dt};
+        }
+        return true;
+    }
+
+    const std::uint64_t spanMs = std::clamp<std::uint64_t>(currMs_ - prevMs_, 10, 250);
+    // Render slightly behind latest arrival (one interval) for jitter-free interpolation.
+    const std::uint64_t elapsed = nowMs > currMs_ ? (nowMs - currMs_) : 0;
+    if (elapsed < spanMs) {
+        const float t = static_cast<float>(elapsed) / static_cast<float>(spanMs);
+        out.pos = lerp_vec3(prev_.pos, curr_.pos, t);
+        out.vel = lerp_vec3(prev_.vel, curr_.vel, t);
+        out.heading = lerp_angle_deg(prev_.heading, curr_.heading, t);
+        out.aimTarget = lerp_vec3(prev_.aimTarget, curr_.aimTarget, t);
+        if (curr_.flags & PlayerFlags::kInVehicle) {
+            out.vehPos = lerp_vec3(prev_.vehPos, curr_.vehPos, t);
+            out.vehVel = lerp_vec3(prev_.vehVel, curr_.vehVel, t);
+            out.vehRot = {
+                lerp_angle_deg(prev_.vehRot.x, curr_.vehRot.x, t),
+                lerp_angle_deg(prev_.vehRot.y, curr_.vehRot.y, t),
+                lerp_angle_deg(prev_.vehRot.z, curr_.vehRot.z, t)
+            };
+        }
+    } else {
+        const std::uint64_t extrapMs = std::min<std::uint64_t>(elapsed - spanMs, kMaxExtrapMs);
+        const float dt = static_cast<float>(extrapMs) * 0.001f;
+        out.pos = {curr_.pos.x + curr_.vel.x * dt, curr_.pos.y + curr_.vel.y * dt, curr_.pos.z + curr_.vel.z * dt};
+        if (curr_.flags & PlayerFlags::kInVehicle) {
+            out.vehPos = {curr_.vehPos.x + curr_.vehVel.x * dt,
+                          curr_.vehPos.y + curr_.vehVel.y * dt,
+                          curr_.vehPos.z + curr_.vehVel.z * dt};
+        }
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Wire Encoding / Decoding
+// -----------------------------------------------------------------------------
+
+std::vector<std::uint8_t> EncodePlayerState(std::uint32_t sessionId, const PlayerState& s) {
+    Writer w;
+    w.buf.reserve(128);
+    w.header(PacketType::PlayerState, sessionId);
+    w.u8(s.slot);
+    w.u32(s.sequence);
+    w.u32(s.flags);
+    w.vec3(s.pos);
+    w.vec3(s.vel);
+    w.f32(s.heading);
+    w.vec3(s.aimTarget);
+    w.u32(s.weaponHash);
+    w.i32(s.ammo);
+    w.i16(s.health);
+    w.i16(s.maxHealth);
+    w.u32(s.modelHash);
+    if (s.flags & PlayerFlags::kInVehicle) {
+        w.u32(s.vehNetId);
+        w.u32(s.vehModel);
+        w.i8(s.vehSeat);
+        w.vec3(s.vehPos);
+        w.vec3(s.vehRot);
+        w.vec3(s.vehVel);
+    }
+    return w.buf;
+}
+
+bool DecodePlayerState(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, PlayerState& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::PlayerState) return false;
+    PlayerState s{};
+    if (!r.u8(s.slot) || s.slot >= kMaxPlayers) return false;
+    if (!r.u32(s.sequence) || !r.u32(s.flags) || !r.vec3(s.pos) || !r.vec3(s.vel) ||
+        !r.f32(s.heading) || !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
+        !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash)) {
+        return false;
+    }
+    if (s.flags & PlayerFlags::kInVehicle) {
+        if (!r.u32(s.vehNetId) || !r.u32(s.vehModel) || !r.i8(s.vehSeat) ||
+            !r.vec3(s.vehPos) || !r.vec3(s.vehRot) || !r.vec3(s.vehVel)) {
+            return false;
+        }
+    }
+    out = s;
+    return true;
+}
+
+std::vector<std::uint8_t> EncodeWorldState(std::uint32_t sessionId, const WorldState& world) {
+    Writer w;
+    w.header(PacketType::WorldSync, sessionId);
+    w.u8(world.hour);
+    w.u8(world.minute);
+    w.u8(world.second);
+    w.u8(world.flags);
+    w.u32(world.weatherHash);
+    return w.buf;
+}
+
+bool DecodeWorldState(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, WorldState& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::WorldSync) return false;
+    WorldState w{};
+    if (!r.u8(w.hour) || !r.u8(w.minute) || !r.u8(w.second) || !r.u8(w.flags) || !r.u32(w.weatherHash)) {
+        return false;
+    }
+    if (w.hour > 23 || w.minute > 59 || w.second > 59) return false;
+    out = w;
+    return true;
+}
+
+std::vector<std::uint8_t> EncodeShotEvent(std::uint32_t sessionId, const ShotEvent& ev) {
+    Writer w;
+    w.header(PacketType::ShotEvent, sessionId);
+    w.u8(ev.shooterSlot);
+    w.u32(ev.eventSeq);
+    w.u32(ev.weaponHash);
+    w.vec3(ev.origin);
+    w.vec3(ev.target);
+    return w.buf;
+}
+
+bool DecodeShotEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, ShotEvent& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::ShotEvent) return false;
+    ShotEvent ev{};
+    if (!r.u8(ev.shooterSlot) || ev.shooterSlot >= kMaxPlayers ||
+        !r.u32(ev.eventSeq) || !r.u32(ev.weaponHash) || !r.vec3(ev.origin) || !r.vec3(ev.target)) {
+        return false;
+    }
+    out = ev;
+    return true;
+}
+
+std::vector<std::uint8_t> EncodeTeleportEvent(std::uint32_t sessionId, const TeleportEvent& ev) {
+    Writer w;
+    w.header(PacketType::Teleport, sessionId);
+    w.u8(ev.initiatorSlot);
+    w.u32(ev.eventSeq);
+    w.vec3(ev.targetPos);
+    w.f32(ev.heading);
+    return w.buf;
+}
+
+bool DecodeTeleportEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, TeleportEvent& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::Teleport) return false;
+    TeleportEvent ev{};
+    if (!r.u8(ev.initiatorSlot) || ev.initiatorSlot >= kMaxPlayers ||
+        !r.u32(ev.eventSeq) || !r.vec3(ev.targetPos) || !r.f32(ev.heading)) {
+        return false;
+    }
+    out = ev;
+    return true;
+}
+
+Mode ParseMode(std::string_view value) {
+    if (value == "host" || value == "HOST" || value == "Host") return Mode::Host;
+    if (value == "join" || value == "JOIN" || value == "Join" ||
+        value == "client" || value == "CLIENT" || value == "Client") return Mode::Client;
+    return Mode::Off;
+}
+
+const char* ModeKey(Mode mode) {
+    switch (mode) {
+        case Mode::Host:   return "host";
+        case Mode::Client: return "join";
+        default:           return "off";
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Session (Winsock2 UDP)
+// -----------------------------------------------------------------------------
+
+struct Session::Impl {
+    bool wsaStarted = false;
+    SOCKET sock = INVALID_SOCKET;
+    SOCKET scanSock = INVALID_SOCKET;
+    sockaddr_in hostAddr{};
+    std::array<sockaddr_in, kMaxPlayers> peerAddrs{};
+    std::array<bool, kMaxPlayers> hasPeerAddr{};
+
+    bool EnsureWsa() {
+        if (wsaStarted) return true;
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsaStarted = true;
+        return true;
+    }
+
+    void CloseSocket() {
+        if (sock != INVALID_SOCKET) {
+            closesocket(sock);
+            sock = INVALID_SOCKET;
+        }
+        hasPeerAddr.fill(false);
+    }
+
+    void CloseScanSocket() {
+        if (scanSock != INVALID_SOCKET) {
+            closesocket(scanSock);
+            scanSock = INVALID_SOCKET;
+        }
+    }
+
+    ~Impl() {
+        CloseSocket();
+        CloseScanSocket();
+        if (wsaStarted) {
+            WSACleanup();
+            wsaStarted = false;
+        }
+    }
+};
+
+Session::Session() : impl_(new Impl()) {
+    ResetState();
+}
+
+Session::~Session() {
+    Stop();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+void Session::ResetState() {
+    state_ = ConnectionState::Disconnected;
+    localSlot_ = 0;
+    boundPort_ = 0;
+    sessionId_ = 0;
+    txStateSeq_ = 0;
+    txEventSeq_ = 0;
+    lastStateSendMs_ = 0;
+    lastHeartbeatMs_ = 0;
+    lastWorldSendMs_ = 0;
+    lastJoinSendMs_ = 0;
+    for (int i = 0; i < kMaxPlayers; ++i) {
+        peers_[i] = {};
+        peers_[i].slot = static_cast<std::uint8_t>(i);
+        interps_[i].Reset();
+        lastEventSeq_[i] = 0;
+    }
+    pendingShots_.clear();
+    pendingTeleport_.reset();
+    pendingDamage_.clear();
+    pendingWorld_.reset();
+}
+
+bool Session::StartHost(std::uint16_t port, std::string_view playerName, std::uint64_t nowMs) {
+    Stop();
+    if (!impl_->EnsureWsa()) {
+        lastError_ = "WSAStartup failed";
+        return false;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        lastError_ = "Failed to create UDP socket";
+        return false;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        lastError_ = "Failed to bind UDP port " + std::to_string(port);
+        closesocket(s);
+        return false;
+    }
+    sockaddr_in actual{};
+    int actualLen = sizeof(actual);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&actual), &actualLen) == 0) {
+        boundPort_ = ntohs(actual.sin_port);
+    } else {
+        boundPort_ = port;
+    }
+
+    impl_->sock = s;
+    state_ = ConnectionState::Hosting;
+    localSlot_ = 0;
+    sessionId_ = generate_session_id();
+    localName_ = sanitize_name(playerName);
+    lastError_.clear();
+
+    peers_[0].connected = true;
+    peers_[0].slot = 0;
+    peers_[0].name = localName_;
+    peers_[0].pingMs = 0;
+    peers_[0].lastSeenMs = nowMs;
+    return true;
+}
+
+bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::string_view playerName, std::uint64_t nowMs) {
+    Stop();
+    if (!impl_->EnsureWsa()) {
+        lastError_ = "WSAStartup failed";
+        return false;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    addrinfo* result = nullptr;
+    const std::string hostStr(hostIp);
+    const std::string portStr = std::to_string(port);
+    if (getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &result) != 0 || !result) {
+        lastError_ = "Could not resolve host: " + hostStr;
+        return false;
+    }
+    sockaddr_in target{};
+    std::memcpy(&target, result->ai_addr, sizeof(target));
+    freeaddrinfo(result);
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        lastError_ = "Failed to create UDP socket";
+        return false;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+
+    sockaddr_in bindAddr{};
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_addr.s_addr = INADDR_ANY;
+    bindAddr.sin_port = 0;
+    if (bind(s, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+        lastError_ = "Failed to bind client UDP socket";
+        closesocket(s);
+        return false;
+    }
+    sockaddr_in actual{};
+    int actualLen = sizeof(actual);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&actual), &actualLen) == 0) {
+        boundPort_ = ntohs(actual.sin_port);
+    }
+
+    impl_->sock = s;
+    impl_->hostAddr = target;
+    state_ = ConnectionState::Connecting;
+    localSlot_ = 0;
+    sessionId_ = 0;
+    localName_ = sanitize_name(playerName);
+    lastJoinSendMs_ = 0; // Send immediately on first Poll.
+    lastError_.clear();
+
+    // Send initial JoinRequest immediately.
+    Writer w;
+    w.header(PacketType::JoinRequest, 0);
+    w.str24(localName_);
+    SendToHost(w.buf.data(), w.buf.size());
+    lastJoinSendMs_ = nowMs;
+    return true;
+}
+
+void Session::Stop() {
+    if (impl_ && impl_->sock != INVALID_SOCKET && state_ != ConnectionState::Disconnected) {
+        Writer w;
+        w.header(PacketType::Disconnect, sessionId_);
+        w.u8(localSlot_);
+        if (state_ == ConnectionState::Hosting) {
+            for (int i = 1; i < kMaxPlayers; ++i) {
+                if (peers_[i].connected) SendToPeer(i, w.buf.data(), w.buf.size());
+            }
+        } else {
+            SendToHost(w.buf.data(), w.buf.size());
+        }
+    }
+    if (impl_) impl_->CloseSocket();
+    ResetState();
+}
+
+int Session::ConnectedPlayerCount() const {
+    int count = 0;
+    for (const auto& p : peers_) {
+        if (p.connected) ++count;
+    }
+    return count;
+}
+
+int Session::PeerSlotToCloneSlot(std::uint8_t peerSlot) const {
+    if (peerSlot >= kMaxPlayers || peerSlot == localSlot_) return -1;
+    return peerSlot < localSlot_ ? static_cast<int>(peerSlot) : static_cast<int>(peerSlot) - 1;
+}
+
+int Session::CloneSlotToPeerSlot(std::size_t cloneSlot) const {
+    if (cloneSlot >= kMaxRemoteSlots) return -1;
+    const int idx = static_cast<int>(cloneSlot);
+    return idx < static_cast<int>(localSlot_) ? idx : idx + 1;
+}
+
+void Session::SendToHost(const std::uint8_t* data, std::size_t len) {
+    if (!impl_ || impl_->sock == INVALID_SOCKET) return;
+    sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+           reinterpret_cast<const sockaddr*>(&impl_->hostAddr), sizeof(impl_->hostAddr));
+}
+
+void Session::SendToPeer(int slot, const std::uint8_t* data, std::size_t len) {
+    if (!impl_ || impl_->sock == INVALID_SOCKET) return;
+    if (slot < 0 || slot >= kMaxPlayers || !impl_->hasPeerAddr[slot]) return;
+    sendto(impl_->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+           reinterpret_cast<const sockaddr*>(&impl_->peerAddrs[slot]), sizeof(impl_->peerAddrs[slot]));
+}
+
+void Session::RelayToOthers(const std::uint8_t* data, std::size_t len, int excludeSlot) {
+    for (int i = 1; i < kMaxPlayers; ++i) {
+        if (i == excludeSlot || !peers_[i].connected) continue;
+        SendToPeer(i, data, len);
+    }
+}
+
+void Session::SendRosterToAll() {
+    if (state_ != ConnectionState::Hosting) return;
+    Writer w;
+    w.header(PacketType::RosterUpdate, sessionId_);
+    for (int i = 0; i < kMaxPlayers; ++i) {
+        w.u8(peers_[i].connected ? 1 : 0);
+        w.u16(static_cast<std::uint16_t>(std::min<std::uint32_t>(peers_[i].pingMs, 65535)));
+        w.str24(peers_[i].name);
+    }
+    RelayToOthers(w.buf.data(), w.buf.size(), -1);
+}
+
+void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void* senderAddr,
+                           int senderAddrLen, std::uint64_t nowMs) {
+    if (len < kHeaderSize || senderAddrLen < static_cast<int>(sizeof(sockaddr_in))) return;
+    const auto& from = *static_cast<const sockaddr_in*>(senderAddr);
+
+    Reader r{data, len, 0};
+    PacketType type{};
+    std::uint32_t pktSession = 0;
+    if (!r.header(type, pktSession)) return;
+
+    if (state_ == ConnectionState::Hosting) {
+        if (type == PacketType::DiscoverReq) {
+            Writer resp;
+            resp.header(PacketType::DiscoverResp, sessionId_);
+            resp.u16(boundPort_);
+            resp.u8(static_cast<std::uint8_t>(ConnectedPlayerCount()));
+            resp.u8(static_cast<std::uint8_t>(kMaxPlayers));
+            resp.str24(localName_);
+            sendto(impl_->sock, reinterpret_cast<const char*>(resp.buf.data()),
+                   static_cast<int>(resp.buf.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&from), sizeof(from));
+            return;
+        }
+        if (type == PacketType::JoinRequest) {
+            std::string name;
+            if (!r.str24(name)) return;
+            name = sanitize_name(name);
+
+            // Check if this endpoint is already assigned (re-transmitted JoinRequest).
+            int assignedSlot = -1;
+            for (int i = 1; i < kMaxPlayers; ++i) {
+                if (peers_[i].connected && impl_->hasPeerAddr[i] && same_endpoint(impl_->peerAddrs[i], from)) {
+                    assignedSlot = i;
+                    break;
+                }
+            }
+            if (assignedSlot < 0) {
+                for (int i = 1; i < kMaxPlayers; ++i) {
+                    if (!peers_[i].connected) {
+                        assignedSlot = i;
+                        break;
+                    }
+                }
+            }
+            if (assignedSlot < 0) {
+                Writer rej;
+                rej.header(PacketType::JoinReject, sessionId_);
+                rej.u8(1); // Session full (4/4)
+                sendto(impl_->sock, reinterpret_cast<const char*>(rej.buf.data()),
+                       static_cast<int>(rej.buf.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&from), sizeof(from));
+                return;
+            }
+
+            peers_[assignedSlot].connected = true;
+            peers_[assignedSlot].slot = static_cast<std::uint8_t>(assignedSlot);
+            peers_[assignedSlot].name = name;
+            peers_[assignedSlot].lastSeenMs = nowMs;
+            peers_[assignedSlot].pingMs = 0;
+            impl_->peerAddrs[assignedSlot] = from;
+            impl_->hasPeerAddr[assignedSlot] = true;
+
+            Writer acc;
+            acc.header(PacketType::JoinAccept, sessionId_);
+            acc.u8(static_cast<std::uint8_t>(assignedSlot));
+            SendToPeer(assignedSlot, acc.buf.data(), acc.buf.size());
+            SendRosterToAll();
+            return;
+        }
+
+        if (pktSession != sessionId_) return;
+
+        // Identify sender slot.
+        int senderSlot = -1;
+        for (int i = 1; i < kMaxPlayers; ++i) {
+            if (peers_[i].connected && impl_->hasPeerAddr[i] && same_endpoint(impl_->peerAddrs[i], from)) {
+                senderSlot = i;
+                break;
+            }
+        }
+        if (senderSlot < 0) return;
+        peers_[senderSlot].lastSeenMs = nowMs;
+
+        switch (type) {
+            case PacketType::Disconnect: {
+                peers_[senderSlot] = {};
+                peers_[senderSlot].slot = static_cast<std::uint8_t>(senderSlot);
+                interps_[senderSlot].Reset();
+                impl_->hasPeerAddr[senderSlot] = false;
+                SendRosterToAll();
+                break;
+            }
+            case PacketType::PlayerState: {
+                PlayerState ps{};
+                std::uint32_t sid = 0;
+                if (!DecodePlayerState(data, len, sid, ps) || ps.slot != senderSlot) return;
+                peers_[senderSlot].hasState = true;
+                peers_[senderSlot].latestState = ps;
+                interps_[senderSlot].PushSnapshot(ps, nowMs);
+                RelayToOthers(data, len, senderSlot);
+                break;
+            }
+            case PacketType::ShotEvent: {
+                ShotEvent ev{};
+                std::uint32_t sid = 0;
+                if (!DecodeShotEvent(data, len, sid, ev) || ev.shooterSlot != senderSlot) return;
+                if (ev.eventSeq > lastEventSeq_[senderSlot]) {
+                    lastEventSeq_[senderSlot] = ev.eventSeq;
+                    pendingShots_.push_back(ev);
+                    RelayToOthers(data, len, senderSlot);
+                }
+                break;
+            }
+            case PacketType::Teleport: {
+                TeleportEvent ev{};
+                std::uint32_t sid = 0;
+                if (!DecodeTeleportEvent(data, len, sid, ev) || ev.initiatorSlot != senderSlot) return;
+                if (ev.eventSeq > lastEventSeq_[senderSlot]) {
+                    lastEventSeq_[senderSlot] = ev.eventSeq;
+                    pendingTeleport_ = ev;
+                    RelayToOthers(data, len, senderSlot);
+                }
+                break;
+            }
+            case PacketType::Damage: {
+                DamageEvent ev{};
+                if (!r.u8(ev.attackerSlot) || !r.u8(ev.victimSlot) || !r.u32(ev.eventSeq) ||
+                    !r.i16(ev.amount) || !r.u32(ev.weaponHash)) return;
+                if (ev.attackerSlot != senderSlot || ev.victimSlot >= kMaxPlayers) return;
+                if (ev.victimSlot == 0) {
+                    pendingDamage_.push_back(ev);
+                } else if (peers_[ev.victimSlot].connected) {
+                    SendToPeer(ev.victimSlot, data, len);
+                }
+                break;
+            }
+            case PacketType::Ping: {
+                std::uint64_t sentMs = 0;
+                if (!r.u64(sentMs)) return;
+                Writer pong;
+                pong.header(PacketType::Pong, sessionId_);
+                pong.u64(sentMs);
+                SendToPeer(senderSlot, pong.buf.data(), pong.buf.size());
+                break;
+            }
+            case PacketType::Pong: {
+                std::uint64_t sentMs = 0;
+                if (!r.u64(sentMs) || nowMs < sentMs) return;
+                peers_[senderSlot].pingMs = static_cast<std::uint32_t>(nowMs - sentMs);
+                break;
+            }
+            default:
+                break;
+        }
+        return;
+    }
+
+    // Client mode: only accept packets from the configured host endpoint.
+    if (!same_endpoint(from, impl_->hostAddr)) return;
+
+    if (state_ == ConnectionState::Connecting) {
+        if (type == PacketType::JoinAccept) {
+            std::uint8_t slot = 0;
+            if (!r.u8(slot) || slot == 0 || slot >= kMaxPlayers) return;
+            sessionId_ = pktSession;
+            localSlot_ = slot;
+            state_ = ConnectionState::Connected;
+            peers_[0].connected = true;
+            peers_[0].slot = 0;
+            peers_[0].lastSeenMs = nowMs;
+            peers_[localSlot_].connected = true;
+            peers_[localSlot_].slot = localSlot_;
+            peers_[localSlot_].name = localName_;
+            peers_[localSlot_].lastSeenMs = nowMs;
+            lastError_.clear();
+            return;
+        }
+        if (type == PacketType::JoinReject) {
+            lastError_ = "Host rejected join (session full)";
+            Stop();
+            return;
+        }
+        return;
+    }
+
+    if (state_ != ConnectionState::Connected || pktSession != sessionId_) return;
+    peers_[0].lastSeenMs = nowMs;
+
+    switch (type) {
+        case PacketType::Disconnect: {
+            std::uint8_t slot = 0;
+            if (!r.u8(slot)) return;
+            if (slot == 0) {
+                lastError_ = "Host closed the session";
+                Stop();
+            }
+            break;
+        }
+        case PacketType::RosterUpdate: {
+            for (int i = 0; i < kMaxPlayers; ++i) {
+                std::uint8_t conn = 0;
+                std::uint16_t ping = 0;
+                std::string name;
+                if (!r.u8(conn) || !r.u16(ping) || !r.str24(name)) return;
+                const bool wasConnected = peers_[i].connected;
+                peers_[i].connected = (conn != 0);
+                peers_[i].slot = static_cast<std::uint8_t>(i);
+                peers_[i].name = name;
+                if (i != localSlot_) peers_[i].pingMs = ping;
+                if (wasConnected && !peers_[i].connected) {
+                    peers_[i].hasState = false;
+                    interps_[i].Reset();
+                }
+            }
+            break;
+        }
+        case PacketType::PlayerState: {
+            PlayerState ps{};
+            std::uint32_t sid = 0;
+            if (!DecodePlayerState(data, len, sid, ps) || ps.slot == localSlot_) return;
+            peers_[ps.slot].connected = true;
+            peers_[ps.slot].lastSeenMs = nowMs;
+            peers_[ps.slot].hasState = true;
+            peers_[ps.slot].latestState = ps;
+            interps_[ps.slot].PushSnapshot(ps, nowMs);
+            break;
+        }
+        case PacketType::WorldSync: {
+            WorldState ws{};
+            std::uint32_t sid = 0;
+            if (!DecodeWorldState(data, len, sid, ws)) return;
+            pendingWorld_ = ws;
+            break;
+        }
+        case PacketType::ShotEvent: {
+            ShotEvent ev{};
+            std::uint32_t sid = 0;
+            if (!DecodeShotEvent(data, len, sid, ev) || ev.shooterSlot == localSlot_) return;
+            if (ev.eventSeq > lastEventSeq_[ev.shooterSlot]) {
+                lastEventSeq_[ev.shooterSlot] = ev.eventSeq;
+                pendingShots_.push_back(ev);
+            }
+            break;
+        }
+        case PacketType::Teleport: {
+            TeleportEvent ev{};
+            std::uint32_t sid = 0;
+            if (!DecodeTeleportEvent(data, len, sid, ev) || ev.initiatorSlot == localSlot_) return;
+            pendingTeleport_ = ev;
+            break;
+        }
+        case PacketType::Damage: {
+            DamageEvent ev{};
+            if (!r.u8(ev.attackerSlot) || !r.u8(ev.victimSlot) || !r.u32(ev.eventSeq) ||
+                !r.i16(ev.amount) || !r.u32(ev.weaponHash)) return;
+            if (ev.victimSlot == localSlot_) {
+                pendingDamage_.push_back(ev);
+            }
+            break;
+        }
+        case PacketType::Ping: {
+            std::uint64_t sentMs = 0;
+            if (!r.u64(sentMs)) return;
+            Writer pong;
+            pong.header(PacketType::Pong, sessionId_);
+            pong.u64(sentMs);
+            SendToHost(pong.buf.data(), pong.buf.size());
+            break;
+        }
+        case PacketType::Pong: {
+            std::uint64_t sentMs = 0;
+            if (!r.u64(sentMs) || nowMs < sentMs) return;
+            peers_[0].pingMs = static_cast<std::uint32_t>(nowMs - sentMs);
+            peers_[localSlot_].pingMs = peers_[0].pingMs;
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickHz) {
+    if (!impl_ || impl_->sock == INVALID_SOCKET || state_ == ConnectionState::Disconnected) return;
+
+    // 1. Drain all available UDP datagrams.
+    std::uint8_t buf[512];
+    for (int i = 0; i < 64; ++i) {
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        const int n = recvfrom(impl_->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n <= 0) break;
+        HandlePacket(buf, static_cast<std::size_t>(n), &from, fromLen, nowMs);
+        if (state_ == ConnectionState::Disconnected) return;
+    }
+
+    // 2. Retry JoinRequest while connecting.
+    if (state_ == ConnectionState::Connecting) {
+        if (nowMs - lastJoinSendMs_ >= kJoinRetryIntervalMs) {
+            Writer w;
+            w.header(PacketType::JoinRequest, 0);
+            w.str24(localName_);
+            SendToHost(w.buf.data(), w.buf.size());
+            lastJoinSendMs_ = nowMs;
+        }
+        return;
+    }
+
+    // 3. Check peer timeouts and send periodic heartbeats / pings.
+    if (state_ == ConnectionState::Hosting) {
+        bool rosterChanged = false;
+        for (int i = 1; i < kMaxPlayers; ++i) {
+            if (peers_[i].connected && nowMs > peers_[i].lastSeenMs &&
+                nowMs - peers_[i].lastSeenMs >= kPeerTimeoutMs) {
+                peers_[i] = {};
+                peers_[i].slot = static_cast<std::uint8_t>(i);
+                interps_[i].Reset();
+                impl_->hasPeerAddr[i] = false;
+                rosterChanged = true;
+            }
+        }
+        if (rosterChanged) SendRosterToAll();
+
+        if (nowMs - lastHeartbeatMs_ >= kHeartbeatIntervalMs) {
+            lastHeartbeatMs_ = nowMs;
+            Writer ping;
+            ping.header(PacketType::Ping, sessionId_);
+            ping.u64(nowMs);
+            RelayToOthers(ping.buf.data(), ping.buf.size(), -1);
+            SendRosterToAll();
+        }
+    } else if (state_ == ConnectionState::Connected) {
+        if (nowMs > peers_[0].lastSeenMs && nowMs - peers_[0].lastSeenMs >= kPeerTimeoutMs) {
+            lastError_ = "Connection to host timed out";
+            Stop();
+            return;
+        }
+        if (nowMs - lastHeartbeatMs_ >= kHeartbeatIntervalMs) {
+            lastHeartbeatMs_ = nowMs;
+            Writer ping;
+            ping.header(PacketType::Ping, sessionId_);
+            ping.u64(nowMs);
+            SendToHost(ping.buf.data(), ping.buf.size());
+        }
+    }
+
+    // 4. Broadcast local player state at tickHz (clamped 10..60 Hz).
+    const int hz = std::clamp(tickHz, 10, 60);
+    const std::uint64_t intervalMs = static_cast<std::uint64_t>(1000 / hz);
+    if (nowMs - lastStateSendMs_ >= intervalMs) {
+        lastStateSendMs_ = nowMs;
+        PlayerState outgoing = localState;
+        outgoing.slot = localSlot_;
+        outgoing.sequence = ++txStateSeq_;
+        peers_[localSlot_].hasState = true;
+        peers_[localSlot_].latestState = outgoing;
+        peers_[localSlot_].lastSeenMs = nowMs;
+
+        const auto pkt = EncodePlayerState(sessionId_, outgoing);
+        if (state_ == ConnectionState::Hosting) {
+            RelayToOthers(pkt.data(), pkt.size(), -1);
+        } else {
+            SendToHost(pkt.data(), pkt.size());
+        }
+    }
+}
+
+void Session::BroadcastWorldState(std::uint64_t nowMs, const WorldState& world, bool force) {
+    if (state_ != ConnectionState::Hosting) return;
+    if (!force && nowMs - lastWorldSendMs_ < kWorldSyncIntervalMs) return;
+    lastWorldSendMs_ = nowMs;
+    const auto pkt = EncodeWorldState(sessionId_, world);
+    RelayToOthers(pkt.data(), pkt.size(), -1);
+}
+
+void Session::SendShot(const Vec3f& origin, const Vec3f& target, std::uint32_t weaponHash) {
+    if (!IsConnected()) return;
+    ShotEvent ev{};
+    ev.shooterSlot = localSlot_;
+    ev.eventSeq = ++txEventSeq_;
+    ev.weaponHash = weaponHash;
+    ev.origin = origin;
+    ev.target = target;
+    const auto pkt = EncodeShotEvent(sessionId_, ev);
+    if (state_ == ConnectionState::Hosting) RelayToOthers(pkt.data(), pkt.size(), -1);
+    else SendToHost(pkt.data(), pkt.size());
+}
+
+void Session::SendTeleport(const Vec3f& pos, float heading) {
+    if (!IsConnected()) return;
+    TeleportEvent ev{};
+    ev.initiatorSlot = localSlot_;
+    ev.eventSeq = ++txEventSeq_;
+    ev.targetPos = pos;
+    ev.heading = heading;
+    const auto pkt = EncodeTeleportEvent(sessionId_, ev);
+    if (state_ == ConnectionState::Hosting) RelayToOthers(pkt.data(), pkt.size(), -1);
+    else SendToHost(pkt.data(), pkt.size());
+}
+
+void Session::SendDamage(std::uint8_t victimSlot, std::int16_t amount, std::uint32_t weaponHash) {
+    if (!IsConnected() || victimSlot >= kMaxPlayers || victimSlot == localSlot_) return;
+    Writer w;
+    w.header(PacketType::Damage, sessionId_);
+    w.u8(localSlot_);
+    w.u8(victimSlot);
+    w.u32(++txEventSeq_);
+    w.i16(amount);
+    w.u32(weaponHash);
+    if (state_ == ConnectionState::Hosting) SendToPeer(victimSlot, w.buf.data(), w.buf.size());
+    else SendToHost(w.buf.data(), w.buf.size());
+}
+
+bool Session::SampleRemotePeer(std::uint8_t peerSlot, std::uint64_t nowMs, PlayerState& out) const {
+    if (peerSlot >= kMaxPlayers || peerSlot == localSlot_ || !peers_[peerSlot].connected) return false;
+    return interps_[peerSlot].Sample(nowMs, out);
+}
+
+std::vector<ShotEvent> Session::ConsumeShots() {
+    auto out = std::move(pendingShots_);
+    pendingShots_.clear();
+    return out;
+}
+
+std::optional<TeleportEvent> Session::ConsumeTeleport() {
+    auto out = pendingTeleport_;
+    pendingTeleport_.reset();
+    return out;
+}
+
+std::vector<DamageEvent> Session::ConsumeDamageEvents() {
+    auto out = std::move(pendingDamage_);
+    pendingDamage_.clear();
+    return out;
+}
+
+std::optional<WorldState> Session::ConsumeWorldState() {
+    auto out = pendingWorld_;
+    pendingWorld_.reset();
+    return out;
+}
+
+void Session::StartLanScan(std::uint16_t port, std::uint64_t nowMs) {
+    StopLanScan();
+    if (!impl_ || !impl_->EnsureWsa()) return;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    int broadcast = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast), sizeof(broadcast));
+
+    sockaddr_in bindAddr{};
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_addr.s_addr = INADDR_ANY;
+    bindAddr.sin_port = 0;
+    if (bind(s, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+        closesocket(s);
+        return;
+    }
+    impl_->scanSock = s;
+    scanPort_ = port ? port : kDefaultPort;
+    lastScanBroadcastMs_ = 0;
+    discoveredHosts_.clear();
+    PollLanScan(nowMs);
+}
+
+void Session::PollLanScan(std::uint64_t nowMs) {
+    if (!impl_ || impl_->scanSock == INVALID_SOCKET) return;
+
+    // Broadcast a LAN discovery probe every 1.5 seconds (and also probe 127.0.0.1 for local testing).
+    if (lastScanBroadcastMs_ == 0 || nowMs - lastScanBroadcastMs_ >= 1500) {
+        lastScanBroadcastMs_ = nowMs;
+        Writer req;
+        req.header(PacketType::DiscoverReq, 0);
+
+        sockaddr_in bcast{};
+        bcast.sin_family = AF_INET;
+        bcast.sin_addr.s_addr = INADDR_BROADCAST;
+        bcast.sin_port = htons(scanPort_);
+        sendto(impl_->scanSock, reinterpret_cast<const char*>(req.buf.data()),
+               static_cast<int>(req.buf.size()), 0,
+               reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
+
+        sockaddr_in loopback{};
+        loopback.sin_family = AF_INET;
+        loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        loopback.sin_port = htons(scanPort_);
+        sendto(impl_->scanSock, reinterpret_cast<const char*>(req.buf.data()),
+               static_cast<int>(req.buf.size()), 0,
+               reinterpret_cast<const sockaddr*>(&loopback), sizeof(loopback));
+    }
+
+    // Drain incoming DiscoverResp packets.
+    std::uint8_t buf[256];
+    for (int i = 0; i < 32; ++i) {
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        const int n = recvfrom(impl_->scanSock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n <= 0) break;
+        Reader r{buf, static_cast<std::size_t>(n), 0};
+        PacketType type{};
+        std::uint32_t sid = 0;
+        std::uint16_t hostPort = 0;
+        std::uint8_t playerCount = 0, maxPlayers = 0;
+        std::string hostName;
+        if (!r.header(type, sid) || type != PacketType::DiscoverResp) continue;
+        if (!r.u16(hostPort) || !r.u8(playerCount) || !r.u8(maxPlayers) || !r.str24(hostName)) continue;
+
+        char ipBuf[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf))) continue;
+        const std::string addrStr(ipBuf);
+        const std::uint16_t resolvedPort = hostPort ? hostPort : ntohs(from.sin_port);
+
+        auto it = std::find_if(discoveredHosts_.begin(), discoveredHosts_.end(), [&](const DiscoveredHost& h) {
+            return h.address == addrStr && h.port == resolvedPort;
+        });
+        if (it != discoveredHosts_.end()) {
+            it->hostName = sanitize_name(hostName);
+            it->playerCount = playerCount;
+            it->maxPlayers = maxPlayers;
+            it->lastSeenMs = nowMs;
+        } else if (discoveredHosts_.size() < 8) {
+            discoveredHosts_.push_back({addrStr, resolvedPort, sanitize_name(hostName), playerCount, maxPlayers, nowMs});
+        }
+    }
+
+    // Expire stale LAN hosts after 5 seconds.
+    discoveredHosts_.erase(
+        std::remove_if(discoveredHosts_.begin(), discoveredHosts_.end(), [&](const DiscoveredHost& h) {
+            return nowMs > h.lastSeenMs && nowMs - h.lastSeenMs > 5000;
+        }),
+        discoveredHosts_.end());
+}
+
+void Session::StopLanScan() {
+    if (impl_) impl_->CloseScanSocket();
+    discoveredHosts_.clear();
+    lastScanBroadcastMs_ = 0;
+}
+
+} // namespace coop_p2p
