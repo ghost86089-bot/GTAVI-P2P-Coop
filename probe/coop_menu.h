@@ -202,8 +202,9 @@ public:
                 .Tag(view.p2pEndpoint, kStatus)
                 .Hint("Connect to saved p2p_host:p2p_port");
             Button(mp, view.p2pLanScanning ? "Stop Host Scan" : "Scan for Hosts", {Operation::P2PScanLan})
-                .Tag(view.p2pLanScanning ? "Scanning..." : "", view.p2pLanScanning ? kTagCreating : kTagMuted)
-                .Hint("Discover active Multiplayer hosts on Radmin VPN / LAN");
+                .Tag(view.p2pLanScanning ? (view.p2pDiscovered.empty() ? "Scanning..." : std::to_string(view.p2pDiscovered.size()) + " found") : "",
+                     view.p2pLanScanning ? (view.p2pDiscovered.empty() ? kTagCreating : kTagOn) : kTagMuted)
+                .Hint("Discover active Multiplayer hosts on Radmin VPN and LAN");
             for (std::size_t idx = 0; idx < view.p2pDiscovered.size(); ++idx) {
                 Button(mp, "Join " + view.p2pDiscovered[idx].label, {Operation::P2PJoinDiscovered, idx})
                     .Tag(view.p2pDiscovered[idx].tag, kTagOn)

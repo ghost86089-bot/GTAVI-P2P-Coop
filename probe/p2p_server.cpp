@@ -410,6 +410,16 @@ private:
                 break;
             }
         }
+        // Auto-recover local host slot 0 after a long pause/loading screen timeout.
+        if (senderSlot < 0 && is_loopback(from) && !peers_[0].connected) {
+            peers_[0].connected = true;
+            peers_[0].addr = from;
+            peers_[0].name = serverName_;
+            peers_[0].lastSeenMs = now;
+            senderSlot = 0;
+            BroadcastRoster();
+            log_line("RECOVERED: P1 '" + serverName_ + "' from " + endpoint_str(from));
+        }
         if (senderSlot < 0) return;
         peers_[senderSlot].lastSeenMs = now;
 

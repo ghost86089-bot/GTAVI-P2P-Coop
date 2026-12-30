@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1467,27 +1468,78 @@ void Session::StartLanScan(std::uint16_t port, std::uint64_t nowMs) {
 void Session::PollLanScan(std::uint64_t nowMs) {
     if (!impl_ || impl_->scanSock == INVALID_SOCKET) return;
 
-    // Broadcast a LAN discovery probe every 1.5 seconds (and also probe 127.0.0.1 for local testing).
+    // Broadcast discovery probe on EVERY active network adapter + unicast to all known ARP/Radmin VPN neighbors!
     if (lastScanBroadcastMs_ == 0 || nowMs - lastScanBroadcastMs_ >= 1500) {
         lastScanBroadcastMs_ = nowMs;
         Writer req;
         req.header(PacketType::DiscoverReq, 0);
 
-        sockaddr_in bcast{};
-        bcast.sin_family = AF_INET;
-        bcast.sin_addr.s_addr = INADDR_BROADCAST;
-        bcast.sin_port = htons(scanPort_);
-        sendto(impl_->scanSock, reinterpret_cast<const char*>(req.buf.data()),
-               static_cast<int>(req.buf.size()), 0,
-               reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
+        std::vector<std::uint32_t> targets;
+        auto addTarget = [&](std::uint32_t netAddr) {
+            if (netAddr == 0) return;
+            if (std::find(targets.begin(), targets.end(), netAddr) == targets.end()) {
+                targets.push_back(netAddr);
+            }
+        };
 
-        sockaddr_in loopback{};
-        loopback.sin_family = AF_INET;
-        loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        loopback.sin_port = htons(scanPort_);
-        sendto(impl_->scanSock, reinterpret_cast<const char*>(req.buf.data()),
-               static_cast<int>(req.buf.size()), 0,
-               reinterpret_cast<const sockaddr*>(&loopback), sizeof(loopback));
+        // 1. Always probe global broadcast and local loopback.
+        addTarget(INADDR_BROADCAST);
+        addTarget(htonl(INADDR_LOOPBACK));
+
+        // 2. Directed subnet broadcast on every active IPv4 interface (e.g. 26.255.255.255 for Radmin, 10.0.0.255 for Wi-Fi).
+        DWORD ifBytes = 0;
+        INTERFACE_INFO ifList[32]{};
+        if (WSAIoctl(impl_->scanSock, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                     ifList, sizeof(ifList), &ifBytes, nullptr, nullptr) == 0) {
+            const DWORD count = ifBytes / sizeof(INTERFACE_INFO);
+            for (DWORD i = 0; i < count; ++i) {
+                const ULONG flags = ifList[i].iiFlags;
+                if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK)) continue;
+                const auto ip = ifList[i].iiAddress.AddressIn.sin_addr.s_addr;
+                const auto mask = ifList[i].iiNetmask.AddressIn.sin_addr.s_addr;
+                if (ip != 0 && mask != 0) {
+                    const std::uint32_t bcast = ip | ~mask;
+                    addTarget(bcast);
+                }
+            }
+        }
+
+        // 3. Direct unicast probe to every known IPv4 neighbor (catches Radmin VPN 26.x.x.x peers even if broadcasts are filtered!).
+        ULONG tableSize = 0;
+        if (GetIpNetTable(nullptr, &tableSize, FALSE) == ERROR_INSUFFICIENT_BUFFER && tableSize > 0 && tableSize <= 65536) {
+            std::vector<std::uint8_t> tableBuf(tableSize);
+            auto* table = reinterpret_cast<MIB_IPNETTABLE*>(tableBuf.data());
+            if (GetIpNetTable(table, &tableSize, FALSE) == NO_ERROR) {
+                for (DWORD i = 0; i < table->dwNumEntries && targets.size() < 96; ++i) {
+                    const auto& row = table->table[i];
+                    if (row.dwType == MIB_IPNET_TYPE_INVALID) continue;
+                    const std::uint32_t hostOrder = ntohl(row.dwAddr);
+                    const std::uint8_t firstOctet = static_cast<std::uint8_t>((hostOrder >> 24) & 0xFF);
+                    // Only probe LAN/VPN subnets (10.x, 26.x Radmin, 100.x Tailscale, 172.16-31.x, 192.168.x).
+                    if (firstOctet == 10 || firstOctet == 26 || firstOctet == 100 ||
+                        firstOctet == 172 || firstOctet == 192) {
+                        addTarget(row.dwAddr);
+                    }
+                }
+            }
+        }
+
+        for (std::uint32_t addr : targets) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = addr;
+            dst.sin_port = htons(scanPort_);
+            sendto(impl_->scanSock, reinterpret_cast<const char*>(req.buf.data()),
+                   static_cast<int>(req.buf.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        }
+
+        if (nowMs - lastJoinLogMs_ >= 4500) {
+            lastJoinLogMs_ = nowMs;
+            Log("p2p: SCAN probed " + std::to_string(targets.size()) +
+                " broadcast/neighbor targets on UDP " + std::to_string(scanPort_) +
+                " (found=" + std::to_string(discoveredHosts_.size()) + ")");
+        }
     }
 
     // Drain incoming DiscoverResp packets.
@@ -1521,7 +1573,11 @@ void Session::PollLanScan(std::uint64_t nowMs) {
             it->maxPlayers = maxPlayers;
             it->lastSeenMs = nowMs;
         } else if (discoveredHosts_.size() < 8) {
-            discoveredHosts_.push_back({addrStr, resolvedPort, sanitize_name(hostName), playerCount, maxPlayers, nowMs});
+            const DiscoveredHost found{addrStr, resolvedPort, sanitize_name(hostName), playerCount, maxPlayers, nowMs};
+            discoveredHosts_.push_back(found);
+            Log("p2p: SCAN found host '" + found.hostName + "' at " + addrStr + ":" +
+                std::to_string(resolvedPort) + " (" + std::to_string(playerCount) + "/" +
+                std::to_string(maxPlayers) + ")");
         }
     }
 

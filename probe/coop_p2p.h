@@ -15,7 +15,7 @@ inline constexpr std::uint16_t kProtocolVersion = 1;
 inline constexpr std::uint16_t kDefaultPort = 7777;
 inline constexpr int kMaxPlayers = 4; // Slot 0 = Host (P1), Slots 1..3 = Peers (P2..P4)
 inline constexpr int kMaxRemoteSlots = 3;
-inline constexpr std::uint64_t kPeerTimeoutMs = 6000;
+inline constexpr std::uint64_t kPeerTimeoutMs = 20000;
 inline constexpr std::uint64_t kHeartbeatIntervalMs = 1000;
 inline constexpr std::uint64_t kWorldSyncIntervalMs = 2000;
 inline constexpr std::uint64_t kJoinRetryIntervalMs = 1000;
