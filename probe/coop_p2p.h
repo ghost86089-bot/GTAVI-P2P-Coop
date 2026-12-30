@@ -263,7 +263,10 @@ bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::
 Mode ParseMode(std::string_view value);
 const char* ModeKey(Mode mode);
 
-// Host Invite helpers (format/parse shareable invites and Windows clipboard integration).
+// Host Invite & Tailscale P2P helpers (IPv4 detection, Tailscale peer discovery, invite codes, clipboard).
+bool IsTailscaleIpv4(std::string_view ip);
+std::vector<std::string> ParseTailscaleStatusPeers(std::string_view statusOutput, std::string_view selfIp = {});
+std::vector<std::string> GetTailscalePeerIpv4s(std::string_view selfIp = {});
 std::vector<std::string> GetLocalIpv4Addresses();
 std::string FormatInvite(std::string_view hostIp, std::uint16_t port, std::uint32_t sessionId = 0);
 bool ParseInvite(std::string_view raw, std::string& outHost, std::uint16_t& outPort);
@@ -412,6 +415,8 @@ private:
     std::optional<WorldState> pendingWorld_;
     std::vector<AnimTransitionEvent> pendingAnimEvents_;
     std::vector<DiscoveredHost> discoveredHosts_;
+    std::vector<std::string> cachedTailscalePeers_;
+    std::uint64_t lastTailscaleRefreshMs_ = 0;
     std::uint16_t scanPort_ = kDefaultPort;
     std::uint64_t lastScanBroadcastMs_ = 0;
 

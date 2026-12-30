@@ -482,6 +482,34 @@ bool test_lan_discovery() {
     return hosts[0].port == port && hosts[0].hostName == "LanHostP1" && hosts[0].playerCount == 1;
 }
 
+bool test_tailscale_ip_and_peer_discovery() {
+    if (!coop_p2p::IsTailscaleIpv4("100.64.0.1")) return false;
+    if (!coop_p2p::IsTailscaleIpv4("100.101.202.33")) return false;
+    if (!coop_p2p::IsTailscaleIpv4("100.127.255.254")) return false;
+    if (coop_p2p::IsTailscaleIpv4("100.63.255.254")) return false;
+    if (coop_p2p::IsTailscaleIpv4("100.128.0.1")) return false;
+    if (coop_p2p::IsTailscaleIpv4("192.168.1.10")) return false;
+    if (coop_p2p::IsTailscaleIpv4("26.148.103.76")) return false;
+
+    const char* sampleStatus =
+        "100.100.10.1    my-pc           user@  windows -\n"
+        "100.100.10.2    brothers-pc     user@  windows active; direct 1.2.3.4:41641\n"
+        "100.100.10.3    friend-laptop   user@  windows idle; relay \"ord\"\n"
+        "100.100.10.4    old-desktop     user@  windows offline\n";
+    const auto peers = coop_p2p::ParseTailscaleStatusPeers(sampleStatus, "100.100.10.1");
+    if (peers.size() != 2 || peers[0] != "100.100.10.2" || peers[1] != "100.100.10.3") {
+        std::fprintf(stderr, "ParseTailscaleStatusPeers mismatch (got %zu peers)\n", peers.size());
+        return false;
+    }
+
+    const std::string tsInvite = coop_p2p::FormatInvite("100.100.10.2", 7777, 0);
+    std::string h;
+    std::uint16_t p = 0;
+    if (!coop_p2p::ParseInvite(tsInvite, h, p) || h != "100.100.10.2" || p != 7777) return false;
+    std::printf("  [PASS] Tailscale 100.64.0.0/10 IP detection, peer parser & invite\n");
+    return true;
+}
+
 bool test_host_invite_parse() {
     const std::string inv = coop_p2p::FormatInvite("192.168.1.42", 7788, 0x1234ABCDu);
     if (inv != "GTAVI-P2P://192.168.1.42:7788/ABCD") return false;
@@ -714,6 +742,10 @@ int main() {
     }
     if (!test_lan_discovery()) {
         std::fprintf(stderr, "FAIL: test_lan_discovery\n");
+        return 1;
+    }
+    if (!test_tailscale_ip_and_peer_discovery()) {
+        std::fprintf(stderr, "FAIL: test_tailscale_ip_and_peer_discovery\n");
         return 1;
     }
     if (!test_host_invite_parse()) {

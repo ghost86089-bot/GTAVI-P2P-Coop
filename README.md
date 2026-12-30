@@ -2,7 +2,7 @@
 
 A **2 to 4 player Peer-to-Peer (UDP) Co-op mod** for **GTA VI Story Mode** on PC.
 
-Works as a universal **ScriptHook VI (`.asi`) mod** with no runtime or launcher lock-in. Every player plays on their own PC with their own native camera, screen, and controls over LAN, virtual LAN (Tailscale / ZeroTier / Radmin VPN), or UDP port forwarding—no dedicated servers required.
+Works as a universal **ScriptHook VI (`.asi`) mod** with no runtime or launcher lock-in. Every player plays on their own PC with their own native camera, screen, and controls over **Tailscale Peer-to-Peer**, LAN, or UDP port forwarding—no dedicated external servers required.
 
 ---
 
@@ -25,7 +25,7 @@ Once in Story Mode, press **F8** (or **LB/L1 + D-pad Left** on controller) and o
 
 ### Host (P1)
 - Select **Host P2P Session** — this automatically **starts a dedicated background UDP server (`p2p_server.exe`)** on port `7777` (stays responsive even during loading screens/cutscenes/low FPS) and copies your **Host Invite** (`GTAVI-P2P://<ip>:<port>/<room>`) to your clipboard!
-- Paste (**Ctrl+V**) the invite to your friends in Discord/chat. You can click **Copy Host Invite** again anytime (or **Switch Invite Network IP** if you use Radmin VPN / Tailscale / ZeroTier).
+- Paste (**Ctrl+V**) the invite to your friends in Discord/chat. You can click **Copy Invite** again anytime (or **Switch Network IP** to cycle between your Tailscale `100.x` IP and LAN IP).
 - Use **Summon all peers to me** (or **Reunite team**) to bring connected friends to your location.
 - Server logs are written to `shvi\p2p_server.log` for easy troubleshooting.
 

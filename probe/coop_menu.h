@@ -185,7 +185,7 @@ public:
         auto& mp = menu_->AddPage("Multiplayer");
         root.Submenu("Multiplayer", mp)
             .Tag(view.p2pStatus, view.p2pConnected ? kTagOn : (view.p2pActive ? kTagCreating : kTagMuted))
-            .Hint("Host or join a 2-4 player Radmin VPN session");
+            .Hint("Host or join a 2-4 player Tailscale P2P session");
         mp.Section("Player: " + view.p2pPlayerName + " | Target: " + view.p2pEndpoint);
         if (!view.p2pLastError.empty()) {
             mp.Section("Last error: " + view.p2pLastError);
@@ -194,17 +194,17 @@ public:
             mp.Section(view.p2pTraffic);
         }
         if (!view.p2pActive) {
-            Button(mp, "Host Session (Radmin VPN)", {Operation::P2PHost})
-                .Hint("Start server on UDP 7777 and copy your Radmin VPN invite");
+            Button(mp, "Host Session (Tailscale P2P)", {Operation::P2PHost})
+                .Hint("Host peer-to-peer on UDP 7777 and copy your Tailscale invite");
             Button(mp, "Join from Clipboard Invite", {Operation::P2PJoinClipboard})
-                .Hint("Copy your friend's invite (or Radmin IP:Port) and click here to join");
+                .Hint("Copy your friend's Tailscale invite (or 100.x IP:Port) and click here");
             Button(mp, "Join Session", {Operation::P2PJoin})
                 .Tag(view.p2pEndpoint, kStatus)
                 .Hint("Connect to saved p2p_host:p2p_port");
             Button(mp, view.p2pLanScanning ? "Stop Host Scan" : "Scan for Hosts", {Operation::P2PScanLan})
                 .Tag(view.p2pLanScanning ? (view.p2pDiscovered.empty() ? "Scanning..." : std::to_string(view.p2pDiscovered.size()) + " found") : "",
                      view.p2pLanScanning ? (view.p2pDiscovered.empty() ? kTagCreating : kTagOn) : kTagMuted)
-                .Hint("Discover active Multiplayer hosts on Radmin VPN and LAN");
+                .Hint("Discover active Multiplayer hosts on Tailscale and LAN");
             for (std::size_t idx = 0; idx < view.p2pDiscovered.size(); ++idx) {
                 Button(mp, "Join " + view.p2pDiscovered[idx].label, {Operation::P2PJoinDiscovered, idx})
                     .Tag(view.p2pDiscovered[idx].tag, kTagOn)
@@ -217,10 +217,10 @@ public:
                 }
                 Button(mp, "Copy Invite", {Operation::P2PCopyInvite})
                     .Tag("Ctrl+V", kTagOn)
-                    .Hint("Copy your Radmin VPN invite to clipboard");
+                    .Hint("Copy your Tailscale P2P invite to clipboard");
                 if (view.p2pHasMultipleIps) {
                     Button(mp, "Switch Network IP", {Operation::P2PCycleInviteIp})
-                        .Hint("Cycle between Radmin VPN and other network IPs");
+                        .Hint("Cycle between Tailscale and other network IPs");
                 }
                 Button(mp, "Summon all players to me", {Operation::Reunite})
                     .Hint("Teleport all connected players to your location");

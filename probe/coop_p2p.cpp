@@ -591,10 +591,145 @@ const char* ModeKey(Mode mode) {
     }
 }
 
+bool IsTailscaleIpv4(std::string_view ip) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = 0;
+    const std::string s(ip);
+    if (std::sscanf(s.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    // Tailscale uses CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
+    return a == 100 && b >= 64 && b <= 127;
+}
+
+namespace {
+
+std::string run_tailscale_cli(std::string_view args, DWORD timeoutMs = 400) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return {};
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    const std::vector<std::string> candidates = {
+        "C:\\Program Files\\Tailscale\\tailscale.exe",
+        "C:\\Program Files (x86)\\Tailscale\\tailscale.exe",
+        "tailscale.exe"
+    };
+
+    PROCESS_INFORMATION pi{};
+    bool launched = false;
+    for (const auto& exe : candidates) {
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.hStdOutput = writePipe;
+        si.hStdError = writePipe;
+        si.wShowWindow = SW_HIDE;
+        std::string cmd = "\"" + exe + "\" " + std::string(args);
+        if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                           CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+            launched = true;
+            break;
+        }
+    }
+    CloseHandle(writePipe);
+    if (!launched) {
+        CloseHandle(readPipe);
+        return {};
+    }
+
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    std::string output;
+    DWORD avail = 0;
+    while (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+        char buf[1024];
+        DWORD read = 0;
+        const DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+        if (!ReadFile(readPipe, buf, toRead, &read, nullptr) || read == 0) break;
+        output.append(buf, read);
+        if (output.size() >= 32768) break;
+    }
+    CloseHandle(readPipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return output;
+}
+
+} // namespace
+
+std::vector<std::string> ParseTailscaleStatusPeers(std::string_view statusOutput, std::string_view selfIp) {
+    std::vector<std::string> peers;
+    std::size_t start = 0;
+    while (start < statusOutput.size()) {
+        std::size_t end = statusOutput.find('\n', start);
+        if (end == std::string_view::npos) end = statusOutput.size();
+        std::string_view line = statusOutput.substr(start, end - start);
+        start = end + 1;
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) line.remove_prefix(1);
+        if (line.empty() || line.front() == '#') continue;
+        // Skip explicitly offline peers in `tailscale status` output.
+        if (line.find("offline") != std::string_view::npos) continue;
+        // First whitespace-delimited token on each peer line is its Tailscale IPv4.
+        const std::size_t ws = line.find_first_of(" \t\r");
+        const std::string_view firstToken = (ws == std::string_view::npos) ? line : line.substr(0, ws);
+        if (!IsTailscaleIpv4(firstToken)) continue;
+        if (!selfIp.empty() && firstToken == selfIp) continue;
+        const std::string ip(firstToken);
+        if (std::find(peers.begin(), peers.end(), ip) == peers.end()) {
+            peers.push_back(ip);
+        }
+    }
+    return peers;
+}
+
+std::vector<std::string> GetTailscalePeerIpv4s(std::string_view selfIp) {
+    const std::string output = run_tailscale_cli("status", 400);
+    if (output.empty()) return {};
+    return ParseTailscaleStatusPeers(output, selfIp);
+}
+
 std::vector<std::string> GetLocalIpv4Addresses() {
     std::vector<std::string> out;
+    auto addIp = [&](const std::string& ip) {
+        if (ip.empty() || ip == "127.0.0.1" || ip == "0.0.0.0" || ip.rfind("169.254.", 0) == 0) return;
+        if (std::find(out.begin(), out.end(), ip) == out.end()) out.push_back(ip);
+    };
+
+    // 1. Check `tailscale ip -4` directly (catches WireGuard TUN interface even if gethostname omits it).
+    {
+        std::string tsOut = run_tailscale_cli("ip -4", 300);
+        const std::size_t nl = tsOut.find_first_of("\r\n \t");
+        if (nl != std::string::npos) tsOut.resize(nl);
+        if (IsTailscaleIpv4(tsOut)) addIp(tsOut);
+    }
+
     WSADATA wsa{};
     const bool started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    // 2. Enumerate active IPv4 interfaces via SIO_GET_INTERFACE_LIST (captures WireGuard/Tailscale & LAN NICs).
+    {
+        SOCKET tmp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (tmp != INVALID_SOCKET) {
+            DWORD ifBytes = 0;
+            INTERFACE_INFO ifList[32]{};
+            if (WSAIoctl(tmp, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                         ifList, sizeof(ifList), &ifBytes, nullptr, nullptr) == 0) {
+                const DWORD count = ifBytes / sizeof(INTERFACE_INFO);
+                for (DWORD i = 0; i < count; ++i) {
+                    const ULONG flags = ifList[i].iiFlags;
+                    if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK)) continue;
+                    char ipBuf[INET_ADDRSTRLEN]{};
+                    if (inet_ntop(AF_INET, &ifList[i].iiAddress.AddressIn.sin_addr, ipBuf, sizeof(ipBuf))) {
+                        addIp(ipBuf);
+                    }
+                }
+            }
+            closesocket(tmp);
+        }
+    }
+
+    // 3. Also query gethostname/getaddrinfo.
     char hostName[256]{};
     if (gethostname(hostName, sizeof(hostName)) == 0) {
         addrinfo hints{};
@@ -606,21 +741,19 @@ std::vector<std::string> GetLocalIpv4Addresses() {
                 const auto* sin = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
                 char ipBuf[INET_ADDRSTRLEN]{};
                 if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
-                const std::string ip(ipBuf);
-                if (ip == "127.0.0.1" || ip == "0.0.0.0" || ip.rfind("169.254.", 0) == 0) continue;
-                if (std::find(out.begin(), out.end(), ip) == out.end()) out.push_back(ip);
+                addIp(ipBuf);
             }
             freeaddrinfo(res);
         }
     }
     if (started) WSACleanup();
-    // Sort: Radmin VPN (26.x) FIRST, then Tailscale/ZeroTier (100.x), then LAN (192.168.x, 10.x), then virtual switches (172.x).
+
+    // Sort: Tailscale P2P (100.64.0.0/10) FIRST, then LAN (192.168.x, 10.x), then others, then virtual switches (172.x).
     auto priority = [](const std::string& ip) -> int {
-        if (ip.rfind("26.", 0) == 0) return 0;
-        if (ip.rfind("100.", 0) == 0) return 1;
-        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) return 2;
-        if (ip.rfind("172.", 0) == 0) return 4;
-        return 3;
+        if (IsTailscaleIpv4(ip)) return 0;
+        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) return 1;
+        if (ip.rfind("172.", 0) == 0) return 3;
+        return 2;
     };
     std::stable_sort(out.begin(), out.end(), [&](const std::string& a, const std::string& b) {
         return priority(a) < priority(b);
@@ -1702,6 +1835,8 @@ void Session::StartLanScan(std::uint16_t port, std::uint64_t nowMs) {
     impl_->scanSock = s;
     scanPort_ = port ? port : kDefaultPort;
     lastScanBroadcastMs_ = 0;
+    lastTailscaleRefreshMs_ = 0;
+    cachedTailscalePeers_.clear();
     discoveredHosts_.clear();
     PollLanScan(nowMs);
 }
@@ -1709,7 +1844,7 @@ void Session::StartLanScan(std::uint16_t port, std::uint64_t nowMs) {
 void Session::PollLanScan(std::uint64_t nowMs) {
     if (!impl_ || impl_->scanSock == INVALID_SOCKET) return;
 
-    // Broadcast discovery probe on EVERY active network adapter + unicast to all known ARP/Radmin VPN neighbors!
+    // Broadcast discovery probe on EVERY active network adapter + direct unicast to all online Tailscale P2P peers!
     if (lastScanBroadcastMs_ == 0 || nowMs - lastScanBroadcastMs_ >= 1500) {
         lastScanBroadcastMs_ = nowMs;
         Writer req;
@@ -1727,7 +1862,21 @@ void Session::PollLanScan(std::uint64_t nowMs) {
         addTarget(INADDR_BROADCAST);
         addTarget(htonl(INADDR_LOOPBACK));
 
-        // 2. Directed subnet broadcast on every active IPv4 interface (e.g. 26.255.255.255 for Radmin, 10.0.0.255 for Wi-Fi).
+        // 2. Refresh online Tailscale peers via `tailscale status` (cached for 10s so scans stay non-blocking).
+        if (lastTailscaleRefreshMs_ == 0 || nowMs - lastTailscaleRefreshMs_ >= 10000) {
+            lastTailscaleRefreshMs_ = nowMs;
+            const auto localIps = GetLocalIpv4Addresses();
+            const std::string selfTs = (!localIps.empty() && IsTailscaleIpv4(localIps[0])) ? localIps[0] : std::string{};
+            cachedTailscalePeers_ = GetTailscalePeerIpv4s(selfTs);
+        }
+        for (const auto& tsPeer : cachedTailscalePeers_) {
+            in_addr addr{};
+            if (inet_pton(AF_INET, tsPeer.c_str(), &addr) == 1) {
+                addTarget(addr.s_addr);
+            }
+        }
+
+        // 3. Directed subnet broadcast on every active IPv4 interface (LAN / Wi-Fi).
         DWORD ifBytes = 0;
         INTERFACE_INFO ifList[32]{};
         if (WSAIoctl(impl_->scanSock, SIO_GET_INTERFACE_LIST, nullptr, 0,
@@ -1745,7 +1894,7 @@ void Session::PollLanScan(std::uint64_t nowMs) {
             }
         }
 
-        // 3. Direct unicast probe to every known IPv4 neighbor (catches Radmin VPN 26.x.x.x peers even if broadcasts are filtered!).
+        // 4. Direct unicast probe to known IPv4 LAN/Tailscale neighbors.
         ULONG tableSize = 0;
         if (GetIpNetTable(nullptr, &tableSize, FALSE) == ERROR_INSUFFICIENT_BUFFER && tableSize > 0 && tableSize <= 65536) {
             std::vector<std::uint8_t> tableBuf(tableSize);
@@ -1756,8 +1905,8 @@ void Session::PollLanScan(std::uint64_t nowMs) {
                     if (row.dwType == MIB_IPNET_TYPE_INVALID) continue;
                     const std::uint32_t hostOrder = ntohl(row.dwAddr);
                     const std::uint8_t firstOctet = static_cast<std::uint8_t>((hostOrder >> 24) & 0xFF);
-                    // Only probe LAN/VPN subnets (10.x, 26.x Radmin, 100.x Tailscale, 172.16-31.x, 192.168.x).
-                    if (firstOctet == 10 || firstOctet == 26 || firstOctet == 100 ||
+                    // Probe LAN and Tailscale subnets (10.x, 100.x Tailscale, 172.16-31.x, 192.168.x).
+                    if (firstOctet == 10 || firstOctet == 100 ||
                         firstOctet == 172 || firstOctet == 192) {
                         addTarget(row.dwAddr);
                     }
@@ -1778,7 +1927,8 @@ void Session::PollLanScan(std::uint64_t nowMs) {
         if (nowMs - lastJoinLogMs_ >= 4500) {
             lastJoinLogMs_ = nowMs;
             Log("p2p: SCAN probed " + std::to_string(targets.size()) +
-                " broadcast/neighbor targets on UDP " + std::to_string(scanPort_) +
+                " targets (" + std::to_string(cachedTailscalePeers_.size()) +
+                " Tailscale peers) on UDP " + std::to_string(scanPort_) +
                 " (found=" + std::to_string(discoveredHosts_.size()) + ")");
         }
     }

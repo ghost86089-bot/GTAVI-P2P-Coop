@@ -20,6 +20,6 @@ if exist "%LOCALAPPDATA%\Suspect\mods\shvi\p2p_server.exe" (
     netsh advfirewall firewall add rule name="GTAVI-P2P-Coop Server" dir=out action=allow program="%LOCALAPPDATA%\Suspect\mods\shvi\p2p_server.exe" profile=any
 )
 echo.
-echo [OK] Windows Firewall now allows UDP port 7777 and p2p_server.exe (Private, Public, Radmin/Tailscale VPN).
+echo [OK] Windows Firewall now allows UDP port 7777 and p2p_server.exe (Private, Public, Tailscale P2P).
 echo.
 pause

@@ -5118,7 +5118,7 @@ void run(void*) {
                         view.p2pTraffic += " (WSA " + std::to_string(wsa) + ")";
                     }
                     if (p2pSession.IsClient() && !p2pSession.IsConnected() && tx >= 3 && rx == 0) {
-                        view.p2pTraffic += " - No reply (check Host Firewall/Radmin)";
+                        view.p2pTraffic += " - No reply (check Tailscale & Host Firewall)";
                     }
                 }
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
