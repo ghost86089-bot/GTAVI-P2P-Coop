@@ -439,6 +439,7 @@ struct CloneSlot {
     std::uint64_t lastRemoteTaskMs = 0;
     std::uint32_t lastRemoteWeapon = 0;
     std::uint32_t lastRemoteOutfit = 0;
+    bool loggedRemoteAppearance = false;
     bool prevRemoteJumping = false;
     std::uint64_t lastRemoteDuckMs = 0;
 };
@@ -7355,10 +7356,20 @@ void run(void*) {
                     c.isRemotePeer = true;
                     c.remotePeerSlot = static_cast<std::uint8_t>(peerSlot);
                     c.device = InputDevice::None;
-                    coop_p2p::PlayerState rs{};
-                    if (p2pSession.SampleRemotePeer(static_cast<std::uint8_t>(peerSlot), tNow, rs)) {
+                    if (p2pSession.Peers()[peerSlot].hasState) {
+                        // Use the latest 30Hz snapshot directly for real-time zero-lag positioning.
+                        const coop_p2p::PlayerState rs = p2pSession.Peers()[peerSlot].latestState;
                         const Vec3 targetPos{rs.pos.x, rs.pos.y, rs.pos.z};
                         const Vec3 targetVel{rs.vel.x, rs.vel.y, rs.vel.z};
+                        if (!c.loggedRemoteAppearance && (rs.modelHash != 0 || rs.charHash != 0 || rs.outfitHash != 0)) {
+                            c.loggedRemoteAppearance = true;
+                            char amsg[192];
+                            std::snprintf(amsg, sizeof(amsg),
+                                          "multiplayer: %s remote appearance model=0x%X char=0x%X outfit=0x%X (localModel=0x%X)",
+                                          coop_menu::slot_tag(c.slotId), rs.modelHash, rs.charHash, rs.outfitHash,
+                                          static_cast<std::uint32_t>(A::GET_ENTITY_MODEL(player)));
+                            api->log(amsg);
+                        }
 
                         // Sync death & revive state
                         const bool remoteDead = (rs.flags & coop_p2p::PlayerFlags::kIsDead) != 0;
@@ -7381,7 +7392,7 @@ void run(void*) {
                             c.lastRemoteWeapon = rs.weaponHash;
                             A::SET_CURRENT_PED_WEAPON(c.actor, rs.weaponHash, true, 0, false, false, 4);
                         }
-                        // Sync outfit (only when clone uses a different persistent character than local player)
+                        // Sync outfit (log both hashes; apply when different persistent character than local player)
                         if (hasSetOutfit && rs.outfitHash != 0 && rs.outfitHash != c.lastRemoteOutfit && rs.charHash != 0) {
                             std::uint32_t localCharHash = 0;
                             if (hasGetCharHash) {
@@ -7391,12 +7402,17 @@ void run(void*) {
                             if (rs.charHash != localCharHash) {
                                 A::_SET_PERSCHAR_OUTFIT(rs.charHash, rs.outfitHash);
                                 c.lastRemoteOutfit = rs.outfitHash;
-                                char omsg[128];
+                                char omsg[160];
                                 std::snprintf(omsg, sizeof(omsg), "multiplayer: synced %s outfit 0x%X (char 0x%X)",
                                               coop_menu::slot_tag(c.slotId), rs.outfitHash, rs.charHash);
                                 api->log(omsg);
                             } else {
                                 c.lastRemoteOutfit = rs.outfitHash;
+                                char omsg[160];
+                                std::snprintf(omsg, sizeof(omsg),
+                                              "multiplayer: %s shares local char 0x%X (outfit=0x%X); separate outfit requires different story character",
+                                              coop_menu::slot_tag(c.slotId), rs.charHash, rs.outfitHash);
+                                api->log(omsg);
                             }
                         }
 
@@ -7472,7 +7488,11 @@ void run(void*) {
                                 const Ref curVeh = hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(c.actor, false) : Ref{};
                                 if (valid(curVeh)) A::TASK_LEAVE_VEHICLE(c.actor, curVeh, 0, Ref{}, 0, 0);
                             }
-                            const float dSq = finite(cpos) ? dist_sq(cpos, targetPos) : 9999.0f;
+                            const float dx = finite(cpos) ? (targetPos.x - cpos.x) : 0.0f;
+                            const float dy = finite(cpos) ? (targetPos.y - cpos.y) : 0.0f;
+                            const float dz = finite(cpos) ? (targetPos.z - cpos.z) : 0.0f;
+                            const float dSq = finite(cpos) ? (dx * dx + dy * dy + dz * dz) : 9999.0f;
+                            const float dist = std::sqrt(dSq);
                             const bool remoteAiming = (rs.flags & coop_p2p::PlayerFlags::kIsAiming) != 0;
                             const bool remoteSprinting = (rs.flags & coop_p2p::PlayerFlags::kIsSprinting) != 0;
                             const bool remoteWalking = (rs.flags & coop_p2p::PlayerFlags::kIsWalking) != 0;
@@ -7480,16 +7500,39 @@ void run(void*) {
                             const bool remoteCrouching = (rs.flags & coop_p2p::PlayerFlags::kIsCrouching) != 0;
                             const float headingRad = wrap_rad(rs.heading * (kPi / 180.0f));
                             const float syncPace = rs.moveBlend > 0.15f
-                                ? std::clamp(rs.moveBlend, 0.5f, 3.0f)
+                                ? std::clamp(rs.moveBlend, 0.6f, 3.0f)
                                 : (remoteSprinting ? 3.0f : (remoteWalking ? 1.5f : 0.0f));
 
-                            if (dSq > 64.0f) {
-                                // Very large drift (>8m) or teleport: snap cleanly.
+                            if (dist > 4.0f) {
+                                // Large drift (>4m) or teleport: snap cleanly.
                                 teleport_ped_safe_exact(c.actor, targetPos, hasCoordsNoOff);
                                 if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                                if (hasSetEntityVel && finite(targetVel)) A::SET_ENTITY_VELOCITY(c.actor, targetVel);
                             } else {
-                                // Drive native GTA VI locomotion & animation tasks instead of teleporting each frame
-                                // (teleporting every frame cancels walk/jog/sprint/aim animations).
+                                // Keep native GTA VI animations 100% alive: NEVER call SET_ENTITY_COORDS_NO_OFFSET
+                                // inside 4m. Instead apply smooth proportional velocity tracking every tick so
+                                // real-time position locks tightly while walk/jog/sprint/aim animations play!
+                                if (hasSetEntityVel && dist > 0.10f) {
+                                    float vx = targetVel.x + dx * 5.0f;
+                                    float vy = targetVel.y + dy * 5.0f;
+                                    const float horiz = std::hypot(vx, vy);
+                                    if (horiz > 12.0f) {
+                                        const float scale = 12.0f / horiz;
+                                        vx *= scale;
+                                        vy *= scale;
+                                    }
+                                    Vec3 curVel{};
+                                    if (hasEntityVelocity) {
+                                        const Vec3 cv = shvi::invoke<Vec3>(kGetEntityVelocity, c.actor.lo, c.actor.hi);
+                                        if (dispatched() && finite(cv)) curVel = cv;
+                                    }
+                                    float vz = curVel.z;
+                                    if (std::fabs(dz) > 0.8f || remoteJumping) {
+                                        vz = std::clamp(targetVel.z + dz * 4.0f, -12.0f, 12.0f);
+                                    }
+                                    A::SET_ENTITY_VELOCITY(c.actor, Vec3{vx, vy, vz});
+                                }
+
                                 if (remoteJumping && !c.prevRemoteJumping && hasJump) {
                                     A::TASK_JUMP(c.actor, false);
                                     c.lastRemoteTaskMs = tNow;
@@ -7499,32 +7542,43 @@ void run(void*) {
                                 }
                                 c.prevRemoteJumping = remoteJumping;
 
-                                const Vec3 predictedDest{
-                                    targetPos.x + targetVel.x * 0.15f,
-                                    targetPos.y + targetVel.y * 0.15f,
-                                    targetPos.z
-                                };
-                                const bool moving = (syncPace > 0.2f) || (dSq > 0.65f);
-                                const float taskPace = moving ? std::max(syncPace, dSq > 4.0f ? 3.0f : 1.5f) : 0.0f;
+                                const float vLen = std::hypot(targetVel.x, targetVel.y);
+                                const bool moving = (syncPace > 0.2f) || (vLen > 0.35f) || (dist > 0.45f);
+                                const float taskPace = moving ? std::max(syncPace, dist > 1.8f ? 3.0f : 1.5f) : 0.0f;
+
+                                // Project task destination 2m ahead of velocity so AI never slows for arrival radius mid-stride.
+                                Vec3 taskDest = targetPos;
+                                if (vLen > 0.35f) {
+                                    taskDest.x += (targetVel.x / vLen) * 2.0f;
+                                    taskDest.y += (targetVel.y / vLen) * 2.0f;
+                                }
 
                                 if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
                                 if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, headingRad);
+                                if (hasHeading) {
+                                    const float curHdg = hasGetHeading ? A::GET_ENTITY_HEADING(c.actor) : rs.heading;
+                                    float diff = rs.heading - curHdg;
+                                    while (diff > 180.0f) diff -= 360.0f;
+                                    while (diff < -180.0f) diff += 360.0f;
+                                    if (!moving || std::fabs(diff) > 25.0f) {
+                                        A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                                    }
+                                }
 
-                                if (tNow - c.lastRemoteTaskMs >= 160) {
+                                if (tNow - c.lastRemoteTaskMs >= 140) {
                                     c.lastRemoteTaskMs = tNow;
                                     if (remoteAiming && hasAimWalkTask) {
                                         const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
                                         if (finite(aimPt)) {
                                             A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(
-                                                c.actor, predictedDest, aimPt,
+                                                c.actor, taskDest, aimPt,
                                                 taskPace, 0.5f, 0, 1, 0, Ref{});
                                         }
                                     } else if (moving && hasStraightWalkTask) {
                                         A::TASK_GO_STRAIGHT_TO_COORD(
-                                            c.actor, predictedDest.x, predictedDest.y, predictedDest.z,
+                                            c.actor, taskDest.x, taskDest.y, taskDest.z,
                                             taskPace, 0, -1, 0, rs.heading, 0.5f, 0);
-                                    } else if (!moving && hasStand && dSq <= 0.65f) {
-                                        if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
+                                    } else if (!moving && hasStand && dist <= 0.45f) {
                                         A::TASK_STAND_STILL(c.actor, 500);
                                     }
                                 }
