@@ -40,10 +40,10 @@ jobs:
             -DLARP_BUILD_SHVI_CAMERA_CORE=ON `
             -DFETCHCONTENT_FULLY_DISCONNECTED=ON @deps
 
-      - name: Build p2p_loader.dll, shvi_core.dll, story_probe.asi, and regression tests
+      - name: Build p2p_server.exe, p2p_loader.dll, shvi_core.dll, story_probe.asi, and regression tests
         shell: pwsh
         run: |
-          cmake --build plugin --config Release --target p2p_loader larp_camera_core story_probe coop_regression p2p_regression
+          cmake --build plugin --config Release --target p2p_server p2p_loader larp_camera_core story_probe coop_regression p2p_regression
 
       - name: Run P2P and Co-op regression tests
         shell: pwsh
@@ -56,6 +56,7 @@ jobs:
           $stage = Join-Path $PWD.Path 'dist/GTAVI-P2P-Coop'
           New-Item -ItemType Directory -Force -Path "$stage/shvi/plugins", "$stage/shvi/natives", "$stage/scripts", "$stage/docs" | Out-Null
           Copy-Item 'plugin/Release/p2p_loader.dll' "$stage/p2p_loader.dll"
+          Copy-Item 'plugin/Release/p2p_server.exe' "$stage/shvi/p2p_server.exe"
           Copy-Item 'plugin/shvi/Release/shvi_core.dll' "$stage/shvi/shvi_core.dll"
           Copy-Item 'plugin/Release/story_probe.asi' "$stage/shvi/plugins/story_probe.asi"
           Copy-Item 'runtime/shvi/natives/1794606036.json' "$stage/shvi/natives/1794606036.json"

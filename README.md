@@ -24,9 +24,10 @@ Works as a universal **ScriptHook VI (`.asi`) mod** with no runtime or launcher 
 Once in Story Mode, press **F8** (or **LB/L1 + D-pad Left** on controller) and open **Peer-to-Peer (P2P)**:
 
 ### Host (P1)
-- Select **Host P2P Session** — this automatically generates and copies your **Host Invite** (`GTAVI-P2P://<ip>:<port>/<room>`) to your clipboard!
-- Paste (**Ctrl+V**) the invite to your friends in Discord/chat. You can click **Copy Host Invite** again anytime (or **Switch Invite Network IP** if you use Tailscale/ZeroTier).
+- Select **Host P2P Session** — this automatically **starts a dedicated background UDP server (`p2p_server.exe`)** on port `7777` (stays responsive even during loading screens/cutscenes/low FPS) and copies your **Host Invite** (`GTAVI-P2P://<ip>:<port>/<room>`) to your clipboard!
+- Paste (**Ctrl+V**) the invite to your friends in Discord/chat. You can click **Copy Host Invite** again anytime (or **Switch Invite Network IP** if you use Radmin VPN / Tailscale / ZeroTier).
 - Use **Summon all peers to me** (or **Reunite team**) to bring connected friends to your location.
+- Server logs are written to `shvi\p2p_server.log` for easy troubleshooting.
 
 ### Friends (P2–P4)
 - **Join via Host Invite (Easiest):**

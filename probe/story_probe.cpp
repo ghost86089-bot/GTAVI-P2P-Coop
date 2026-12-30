@@ -4142,6 +4142,8 @@ void run(void*) {
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
     coop_p2p::Config p2pConfig = load_p2p_config(coopIni);
     coop_p2p::Session p2pSession;
+    coop_p2p::ServerProcess p2pServer;
+    std::uint16_t p2pHostedPort = 0;
     p2pSession.SetLogCallback([api](const std::string& msg) { api->log(msg.c_str()); });
     coop_p2p::PlayerState p2pLastLocalState{};
     std::vector<std::string> p2pLocalIps;
@@ -4151,6 +4153,33 @@ void run(void*) {
     bool p2pPrevLocalShooting = false;
     std::uint64_t p2pLastShotSentMs = 0;
     std::uint32_t p2pAppliedWeather = 0;
+    const auto start_p2p_host_with_server = [&](std::uint16_t port, const std::string& name, std::uint64_t now, std::string& outErr) -> bool {
+        p2pSession.Stop();
+        p2pServer.Stop();
+        p2pHostedPort = 0;
+        std::string serverErr;
+        const std::string searchDir = coopIni.parent_path().string();
+        if (p2pServer.Start(port, name, searchDir, serverErr)) {
+            if (p2pSession.StartClient("127.0.0.1", port, name, now, /*asServerHost=*/true)) {
+                p2pHostedPort = port;
+                api->log(("story_probe: started dedicated server " + p2pServer.ExecutablePath() +
+                          " on UDP port " + std::to_string(port)).c_str());
+                outErr.clear();
+                return true;
+            }
+            outErr = p2pSession.LastError();
+            p2pServer.Stop();
+            return false;
+        }
+        api->log(("story_probe: dedicated server unavailable (" + serverErr + "); using built-in UDP host").c_str());
+        if (p2pSession.StartHost(port, name, now)) {
+            p2pHostedPort = p2pSession.BoundPort();
+            outErr.clear();
+            return true;
+        }
+        outErr = p2pSession.LastError();
+        return false;
+    };
     set_status("Waiting for Story Mode...");
 
     const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)) != 0; };
@@ -5028,14 +5057,20 @@ void run(void*) {
                 if (p2pSession.IsHost()) {
                     if (p2pLocalIps.empty()) p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
                     const std::string& ip = p2pLocalIps[p2pInviteIpIndex % p2pLocalIps.size()];
-                    view.p2pInviteCode = coop_p2p::FormatInvite(ip, p2pSession.BoundPort(), p2pSession.SessionId());
+                    const std::uint16_t invPort = p2pHostedPort ? p2pHostedPort : p2pConfig.port;
+                    view.p2pInviteCode = coop_p2p::FormatInvite(ip, invPort, p2pSession.SessionId());
                     view.p2pHasMultipleIps = p2pLocalIps.size() > 1;
                 }
                 view.p2pLastError = p2pSession.LastError();
                 if (p2pSession.IsActive()) {
                     const auto tx = p2pSession.PacketsSent();
                     const auto rx = p2pSession.PacketsReceived();
-                    view.p2pTraffic = "UDP Packets: TX " + std::to_string(tx) + " / RX " + std::to_string(rx);
+                    if (p2pServer.IsRunning()) {
+                        view.p2pTraffic = "Server: Running (UDP " + std::to_string(p2pServer.Port()) + ") | ";
+                    } else {
+                        view.p2pTraffic.clear();
+                    }
+                    view.p2pTraffic += "UDP TX " + std::to_string(tx) + " / RX " + std::to_string(rx);
                     if (const int wsa = p2pSession.LastSocketError(); wsa != 0) {
                         view.p2pTraffic += " (WSA " + std::to_string(wsa) + ")";
                     }
@@ -5063,10 +5098,7 @@ void run(void*) {
                 } else {
                     view.p2pStatus = "Connecting...";
                 }
-                if (p2pLanScanning && !p2pSession.IsActive()) {
-            p2pSession.PollLanScan(tNow);
-        }
-        if (p2pSession.IsActive()) {
+                if (p2pSession.IsActive()) {
                     for (int p = 0; p < coop_p2p::kMaxPlayers; ++p) {
                         const auto& peer = p2pSession.Peers()[p];
                         if (!peer.connected) continue;
@@ -5205,19 +5237,21 @@ void run(void*) {
                     case coop_menu::Operation::P2PHost: {
                         if (p2pLanScanning) { p2pSession.StopLanScan(); p2pLanScanning = false; }
                         p2pConfig = load_p2p_config(coopIni);
-                        if (p2pSession.StartHost(p2pConfig.port, p2pConfig.playerName, tNow)) {
+                        std::string err;
+                        if (start_p2p_host_with_server(p2pConfig.port, p2pConfig.playerName, tNow, err)) {
                             coopCam.selected = false;
                             p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
                             p2pInviteIpIndex = 0;
+                            const std::uint16_t invPort = p2pHostedPort ? p2pHostedPort : p2pConfig.port;
                             const std::string invite = coop_p2p::FormatInvite(
-                                p2pLocalIps[0], p2pSession.BoundPort(), p2pSession.SessionId());
+                                p2pLocalIps[0], invPort, p2pSession.SessionId());
                             coop_p2p::CopyTextToClipboard(invite);
-                            char msg[180];
-                            std::snprintf(msg, sizeof(msg), "Hosting P2P! Invite copied: %s", invite.c_str());
+                            char msg[200];
+                            std::snprintf(msg, sizeof(msg), "Server started! Invite copied: %s", invite.c_str());
                             api->log(msg);
                             set_status(msg);
                         } else {
-                            set_status(p2pSession.LastError().c_str());
+                            set_status(err.c_str());
                         }
                         break;
                     }
@@ -5225,8 +5259,9 @@ void run(void*) {
                         if (p2pSession.IsHost()) {
                             if (p2pLocalIps.empty()) p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
                             const std::string& ip = p2pLocalIps[p2pInviteIpIndex % p2pLocalIps.size()];
+                            const std::uint16_t invPort = p2pHostedPort ? p2pHostedPort : p2pConfig.port;
                             const std::string invite = coop_p2p::FormatInvite(
-                                ip, p2pSession.BoundPort(), p2pSession.SessionId());
+                                ip, invPort, p2pSession.SessionId());
                             if (coop_p2p::CopyTextToClipboard(invite)) {
                                 set_status(("Host Invite copied: " + invite).c_str());
                             } else {
@@ -5240,8 +5275,9 @@ void run(void*) {
                             p2pLocalIps = coop_p2p::GetLocalIpv4Addresses();
                             if (!p2pLocalIps.empty()) {
                                 p2pInviteIpIndex = (p2pInviteIpIndex + 1) % p2pLocalIps.size();
+                                const std::uint16_t invPort = p2pHostedPort ? p2pHostedPort : p2pConfig.port;
                                 const std::string invite = coop_p2p::FormatInvite(
-                                    p2pLocalIps[p2pInviteIpIndex], p2pSession.BoundPort(), p2pSession.SessionId());
+                                    p2pLocalIps[p2pInviteIpIndex], invPort, p2pSession.SessionId());
                                 coop_p2p::CopyTextToClipboard(invite);
                                 set_status(("Invite switched & copied: " + invite).c_str());
                             }
@@ -5328,10 +5364,12 @@ void run(void*) {
                     }
                     case coop_menu::Operation::P2PDisconnect: {
                         p2pSession.Stop();
+                        p2pServer.Stop();
+                        p2pHostedPort = 0;
                         for (const auto& c : clones) {
                             if (c.isRemotePeer && !cleaning(c.slotId)) request_remove(c.slotId);
                         }
-                        api->log("story_probe: P2P session stopped");
+                        api->log("story_probe: P2P session & server stopped");
                         set_status("P2P disconnected");
                         break;
                     }
@@ -6322,10 +6360,11 @@ void run(void*) {
         if (!p2pAutoStarted && p2pConfig.mode != coop_p2p::Mode::Off) {
             p2pAutoStarted = true;
             if (p2pConfig.mode == coop_p2p::Mode::Host) {
-                if (p2pSession.StartHost(p2pConfig.port, p2pConfig.playerName, tNow)) {
+                std::string err;
+                if (start_p2p_host_with_server(p2pConfig.port, p2pConfig.playerName, tNow, err)) {
                     coopCam.selected = false;
-                    api->log("story_probe: auto-started P2P Host from coop.ini");
-                    set_status("P2P Host active");
+                    api->log("story_probe: auto-started P2P server & host from coop.ini");
+                    set_status("P2P Server & Host active");
                 }
             } else if (p2pConfig.mode == coop_p2p::Mode::Client) {
                 if (p2pSession.StartClient(p2pConfig.hostAddress, p2pConfig.port, p2pConfig.playerName, tNow)) {

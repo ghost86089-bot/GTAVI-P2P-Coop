@@ -576,6 +576,102 @@ std::string ReadTextFromClipboard() {
 }
 
 // -----------------------------------------------------------------------------
+// Dedicated Local Server Process (p2p_server.exe)
+// -----------------------------------------------------------------------------
+
+namespace {
+
+bool file_exists_a(const std::string& path) {
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::string find_server_exe(const std::string& searchDir) {
+    std::vector<std::string> candidates;
+    if (!searchDir.empty()) {
+        candidates.push_back(searchDir + "\\p2p_server.exe");
+        candidates.push_back(searchDir + "\\plugins\\p2p_server.exe");
+        candidates.push_back(searchDir + "\\..\\p2p_server.exe");
+        candidates.push_back(searchDir + "\\..\\..\\p2p_server.exe");
+    }
+    candidates.push_back("p2p_server.exe");
+    candidates.push_back("shvi\\p2p_server.exe");
+    candidates.push_back("shvi\\plugins\\p2p_server.exe");
+    for (const auto& c : candidates) {
+        if (file_exists_a(c)) return c;
+    }
+    return {};
+}
+
+} // namespace
+
+ServerProcess::~ServerProcess() {
+    Stop();
+}
+
+bool ServerProcess::IsRunning() const {
+    if (!processHandle_) return false;
+    return WaitForSingleObject(static_cast<HANDLE>(processHandle_), 0) == WAIT_TIMEOUT;
+}
+
+bool ServerProcess::Start(std::uint16_t port, std::string_view hostName, const std::string& searchDir, std::string& outError) {
+    Stop();
+    const std::string exe = find_server_exe(searchDir);
+    if (exe.empty()) {
+        outError = "p2p_server.exe not found";
+        return false;
+    }
+
+    std::string logPath = searchDir.empty() ? std::string("p2p_server.log") : (searchDir + "\\p2p_server.log");
+    const std::string safeName = sanitize_name(hostName);
+    std::string cmd = "\"" + exe + "\" --port " + std::to_string(port) +
+                      " --name \"" + safeName + "\" --log \"" + logPath + "\"";
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+
+    std::vector<char> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back('\0');
+
+    if (!CreateProcessA(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        outError = "Failed to launch p2p_server.exe (Win32 " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    // Give the server a brief moment to bind its UDP socket and verify it didn't exit immediately.
+    if (WaitForSingleObject(pi.hProcess, 150) == WAIT_OBJECT_0) {
+        DWORD exitCode = 0;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hProcess);
+        outError = "p2p_server.exe exited immediately (code " + std::to_string(exitCode) + ", port " + std::to_string(port) + " may already be in use)";
+        return false;
+    }
+    processHandle_ = pi.hProcess;
+    port_ = port;
+    exePath_ = exe;
+    outError.clear();
+    return true;
+}
+
+void ServerProcess::Stop() {
+    if (!processHandle_) return;
+    HANDLE h = static_cast<HANDLE>(processHandle_);
+    // Wait briefly for graceful ServerShutdown exit before terminating.
+    if (WaitForSingleObject(h, 250) == WAIT_TIMEOUT) {
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 500);
+    }
+    CloseHandle(h);
+    processHandle_ = nullptr;
+    port_ = 0;
+    exePath_.clear();
+}
+
+// -----------------------------------------------------------------------------
 // Session (Winsock2 UDP)
 // -----------------------------------------------------------------------------
 
@@ -632,6 +728,7 @@ Session::~Session() {
 
 void Session::ResetState() {
     state_ = ConnectionState::Disconnected;
+    asServerHost_ = false;
     localSlot_ = 0;
     boundPort_ = 0;
     sessionId_ = 0;
@@ -714,7 +811,7 @@ bool Session::StartHost(std::uint16_t port, std::string_view playerName, std::ui
     return true;
 }
 
-bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::string_view playerName, std::uint64_t nowMs) {
+bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::string_view playerName, std::uint64_t nowMs, bool asServerHost) {
     Stop();
     if (!impl_->EnsureWsa()) {
         lastError_ = "WSAStartup failed";
@@ -766,6 +863,7 @@ bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::stri
     impl_->sock = s;
     impl_->hostAddr = target;
     state_ = ConnectionState::Connecting;
+    asServerHost_ = asServerHost;
     localSlot_ = 0;
     sessionId_ = 0;
     localName_ = sanitize_name(playerName);
@@ -776,14 +874,21 @@ bool Session::StartClient(std::string_view hostIp, std::uint16_t port, std::stri
     Writer w;
     w.header(PacketType::JoinRequest, 0);
     w.str24(localName_);
+    if (asServerHost_) w.u8(1);
     SendToHost(w.buf.data(), w.buf.size());
     lastJoinSendMs_ = nowMs;
-    Log("p2p: CLIENT connecting to " + endpoint_to_string(impl_->hostAddr) + " from local port " + std::to_string(boundPort_));
+    Log(std::string(asServerHost_ ? "p2p: HOST-CLIENT connecting to local server " : "p2p: CLIENT connecting to ") +
+        endpoint_to_string(impl_->hostAddr) + " from local port " + std::to_string(boundPort_));
     return true;
 }
 
 void Session::Stop() {
     if (impl_ && impl_->sock != INVALID_SOCKET && state_ != ConnectionState::Disconnected) {
+        if (asServerHost_) {
+            Writer sd;
+            sd.header(PacketType::ServerShutdown, sessionId_);
+            SendToHost(sd.buf.data(), sd.buf.size());
+        }
         Writer w;
         w.header(PacketType::Disconnect, sessionId_);
         w.u8(localSlot_);
@@ -1025,7 +1130,8 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
         if (from.sin_port != impl_->hostAddr.sin_port) return;
         if (type == PacketType::JoinAccept) {
             std::uint8_t slot = 0;
-            if (!r.u8(slot) || slot == 0 || slot >= kMaxPlayers) return;
+            if (!r.u8(slot) || slot >= kMaxPlayers) return;
+            if (slot == 0 && !asServerHost_) return;
             impl_->hostAddr = from;
             sessionId_ = pktSession;
             localSlot_ = slot;
@@ -1039,7 +1145,7 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
             peers_[localSlot_].lastSeenMs = nowMs;
             lastError_.clear();
             Log("p2p: CLIENT connected as P" + std::to_string(localSlot_ + 1) +
-                " to host " + endpoint_to_string(from));
+                " to " + endpoint_to_string(from));
             return;
         }
         if (type == PacketType::JoinReject) {
@@ -1176,6 +1282,7 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
             Writer w;
             w.header(PacketType::JoinRequest, 0);
             w.str24(localName_);
+            if (asServerHost_) w.u8(1);
             SendToHost(w.buf.data(), w.buf.size());
             lastJoinSendMs_ = nowMs;
             if (nowMs - lastJoinLogMs_ >= 5000) {
@@ -1248,11 +1355,15 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
 }
 
 void Session::BroadcastWorldState(std::uint64_t nowMs, const WorldState& world, bool force) {
-    if (state_ != ConnectionState::Hosting) return;
+    if (!IsHost()) return;
     if (!force && nowMs - lastWorldSendMs_ < kWorldSyncIntervalMs) return;
     lastWorldSendMs_ = nowMs;
     const auto pkt = EncodeWorldState(sessionId_, world);
-    RelayToOthers(pkt.data(), pkt.size(), -1);
+    if (state_ == ConnectionState::Hosting) {
+        RelayToOthers(pkt.data(), pkt.size(), -1);
+    } else {
+        SendToHost(pkt.data(), pkt.size());
+    }
 }
 
 void Session::SendShot(const Vec3f& origin, const Vec3f& target, std::uint32_t weaponHash) {

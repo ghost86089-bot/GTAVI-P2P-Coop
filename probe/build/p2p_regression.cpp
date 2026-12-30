@@ -209,6 +209,97 @@ bool test_host_invite_parse() {
     return true;
 }
 
+bool test_dedicated_server_four_players() {
+    constexpr std::uint16_t kTestPort = 17779;
+    coop_p2p::ServerProcess server;
+    std::string err;
+    if (!server.Start(kTestPort, "DedHostP1", "Release", err)) {
+        if (!server.Start(kTestPort, "DedHostP1", ".", err)) {
+            std::fprintf(stderr, "ServerProcess::Start failed: %s\n", err.c_str());
+            return false;
+        }
+    }
+
+    std::uint64_t now = 50000;
+    coop_p2p::Session host, c1, c2, c3, c4;
+    if (!host.StartClient("127.0.0.1", kTestPort, "DedHostP1", now, /*asServerHost=*/true)) {
+        server.Stop();
+        return false;
+    }
+    if (!c1.StartClient("127.0.0.1", kTestPort, "PeerP2", now)) { server.Stop(); return false; }
+    if (!c2.StartClient("127.0.0.1", kTestPort, "PeerP3", now)) { server.Stop(); return false; }
+    if (!c3.StartClient("127.0.0.1", kTestPort, "PeerP4", now)) { server.Stop(); return false; }
+
+    coop_p2p::PlayerState stHost{}, st1{}, st2{}, st3{};
+    stHost.pos = {50.0f, 60.0f, 70.0f};
+    st1.pos = {55.0f, 65.0f, 70.0f};
+    st2.pos = {60.0f, 70.0f, 70.0f};
+    st3.pos = {65.0f, 75.0f, 70.0f};
+
+    for (int step = 0; step < 30; ++step) {
+        now += 40;
+        host.Poll(now, stHost, 30);
+        c1.Poll(now, st1, 30);
+        c2.Poll(now, st2, 30);
+        c3.Poll(now, st3, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const bool okConnect = host.IsHost() && host.IsConnected() && host.LocalSlot() == 0 &&
+                           c1.IsConnected() && c2.IsConnected() && c3.IsConnected() &&
+                           host.ConnectedPlayerCount() == 4;
+    if (!okConnect) {
+        std::fprintf(stderr, "Server connect mismatch: host=%d(slot=%u,n=%d) c1=%d c2=%d c3=%d\n",
+                     host.IsConnected() ? 1 : 0, host.LocalSlot(), host.ConnectedPlayerCount(),
+                     c1.IsConnected() ? 1 : 0, c2.IsConnected() ? 1 : 0, c3.IsConnected() ? 1 : 0);
+        host.Stop(); server.Stop();
+        return false;
+    }
+
+    // 5th client must be rejected cleanly.
+    c4.StartClient("127.0.0.1", kTestPort, "ExtraP5", now);
+    for (int step = 0; step < 10; ++step) {
+        now += 40;
+        host.Poll(now, stHost, 30);
+        c4.Poll(now, st1, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (c4.IsConnected() || c4.IsActive()) {
+        std::fprintf(stderr, "5th player was not rejected\n");
+        host.Stop(); server.Stop();
+        return false;
+    }
+
+    // Host WorldSync, Shot, and Teleport must relay through p2p_server.exe.
+    host.BroadcastWorldState(now, {20, 15, 30, 3, 0x55667788u}, true);
+    c1.SendShot({55.0f, 65.0f, 71.0f}, {90.0f, 95.0f, 71.0f}, 0x1B06D571u);
+    host.SendTeleport({200.0f, 300.0f, 40.0f}, 180.0f);
+
+    for (int step = 0; step < 12; ++step) {
+        now += 40;
+        host.Poll(now, stHost, 30);
+        c1.Poll(now, st1, 30);
+        c2.Poll(now, st2, 30);
+        c3.Poll(now, st3, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto ws = c2.ConsumeWorldState();
+    const auto shots = c3.ConsumeShots();
+    const auto tp = c1.ConsumeTeleport();
+    const bool okRelay = ws && ws->hour == 20 && ws->weatherHash == 0x55667788u &&
+                         !shots.empty() && shots[0].weaponHash == 0x1B06D571u &&
+                         tp && nearf(tp->targetPos.x, 200.0f);
+
+    host.Stop(); // Sends ServerShutdown to p2p_server.exe
+    c1.Stop();
+    c2.Stop();
+    c3.Stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    server.Stop();
+    return okRelay;
+}
+
 } // namespace
 
 int main() {
@@ -230,6 +321,10 @@ int main() {
     }
     if (!test_host_invite_parse()) {
         std::fprintf(stderr, "FAIL: test_host_invite_parse\n");
+        return 1;
+    }
+    if (!test_dedicated_server_four_players()) {
+        std::fprintf(stderr, "FAIL: test_dedicated_server_four_players\n");
         return 1;
     }
     std::printf("p2p_regression: ALL TESTS PASSED\n");

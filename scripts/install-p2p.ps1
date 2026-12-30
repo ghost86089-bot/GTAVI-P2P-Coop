@@ -56,6 +56,11 @@ try {
         (Join-Path $pkgRoot 'runtime\shvi\shvi_core.dll'),
         (Join-Path $pkgRoot 'plugin\shvi\Release\shvi_core.dll')
     )
+    $serverSource = Find-FirstFile @(
+        (Join-Path $pkgRoot 'shvi\p2p_server.exe'),
+        (Join-Path $pkgRoot 'p2p_server.exe'),
+        (Join-Path $pkgRoot 'plugin\Release\p2p_server.exe')
+    )
     $asiSource = Find-FirstFile @(
         (Join-Path $pkgRoot 'shvi\plugins\story_probe.asi'),
         (Join-Path $pkgRoot 'plugins\story_probe.asi'),
@@ -141,6 +146,13 @@ try {
     Copy-Item -LiteralPath $asiSource -Destination $asiDest -Force
     Unblock-File -LiteralPath $asiDest -ErrorAction SilentlyContinue
     Write-Host "[OK] Installed P2P Co-op plugin   -> $asiDest" -ForegroundColor Green
+
+    if ($serverSource) {
+        $serverDest = Join-Path $shviDir 'p2p_server.exe'
+        Copy-Item -LiteralPath $serverSource -Destination $serverDest -Force
+        Unblock-File -LiteralPath $serverDest -ErrorAction SilentlyContinue
+        Write-Host "[OK] Installed dedicated server   -> $serverDest" -ForegroundColor Green
+    }
 
     if ($nativesSource) {
         $nativesDest = Join-Path $nativesDir '1794606036.json'

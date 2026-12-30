@@ -139,7 +139,8 @@ enum class PacketType : std::uint8_t {
     Pong         = 11,
     RosterUpdate = 12,
     DiscoverReq  = 13,
-    DiscoverResp = 14
+    DiscoverResp = 14,
+    ServerShutdown = 15
 };
 
 struct DiscoveredHost {
@@ -190,6 +191,28 @@ bool ParseInvite(std::string_view raw, std::string& outHost, std::uint16_t& outP
 bool CopyTextToClipboard(std::string_view text);
 std::string ReadTextFromClipboard();
 
+// Manages a dedicated background p2p_server.exe process spawned when hosting.
+class ServerProcess {
+public:
+    ServerProcess() = default;
+    ~ServerProcess();
+
+    ServerProcess(const ServerProcess&) = delete;
+    ServerProcess& operator=(const ServerProcess&) = delete;
+
+    // Launches p2p_server.exe on `port`. Searches common folders around `searchDir`.
+    bool Start(std::uint16_t port, std::string_view hostName, const std::string& searchDir, std::string& outError);
+    void Stop();
+    bool IsRunning() const;
+    std::uint16_t Port() const { return port_; }
+    std::string ExecutablePath() const { return exePath_; }
+
+private:
+    void* processHandle_ = nullptr;
+    std::uint16_t port_ = 0;
+    std::string exePath_;
+};
+
 // Non-blocking UDP peer-to-peer session supporting 2 to 4 players.
 // Slot 0 is always the Host (P1); Slots 1..3 are remote clients (P2..P4).
 // On every machine, the local player has `LocalSlot()` in 0..3, and the remaining
@@ -203,12 +226,13 @@ public:
     Session& operator=(const Session&) = delete;
 
     bool StartHost(std::uint16_t port, std::string_view playerName, std::uint64_t nowMs);
-    bool StartClient(std::string_view hostIp, std::uint16_t port, std::string_view playerName, std::uint64_t nowMs);
+    bool StartClient(std::string_view hostIp, std::uint16_t port, std::string_view playerName, std::uint64_t nowMs, bool asServerHost = false);
     void Stop();
 
     bool IsActive() const { return state_ != ConnectionState::Disconnected; }
-    bool IsHost() const { return state_ == ConnectionState::Hosting; }
-    bool IsClient() const { return state_ == ConnectionState::Connecting || state_ == ConnectionState::Connected; }
+    bool IsHost() const { return state_ == ConnectionState::Hosting || (asServerHost_ && localSlot_ == 0 && state_ == ConnectionState::Connected); }
+    bool IsClient() const { return !asServerHost_ && (state_ == ConnectionState::Connecting || state_ == ConnectionState::Connected); }
+    bool IsServerHostMode() const { return asServerHost_; }
     bool IsConnected() const { return state_ == ConnectionState::Hosting || state_ == ConnectionState::Connected; }
     ConnectionState State() const { return state_; }
     std::uint8_t LocalSlot() const { return localSlot_; }
@@ -263,6 +287,7 @@ private:
     Impl* impl_ = nullptr;
 
     ConnectionState state_ = ConnectionState::Disconnected;
+    bool asServerHost_ = false;
     std::uint8_t localSlot_ = 0;
     std::uint16_t boundPort_ = 0;
     std::uint32_t sessionId_ = 0;
