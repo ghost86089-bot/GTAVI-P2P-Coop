@@ -22,8 +22,12 @@ namespace coop_p2p {
 namespace {
 
 constexpr std::size_t kHeaderSize = 12; // magic(4) + version(2) + type(1) + reserved(1) + sessionId(4)
-constexpr float kTeleportSnapDistSq = 15.0f * 15.0f;
-constexpr std::uint64_t kMaxExtrapMs = 200;
+constexpr float kTeleportSnapDistSq = 10.0f * 10.0f;
+constexpr std::uint64_t kMaxExtrapMs = 180;
+constexpr float kPiF = 3.14159265358979323846f;
+constexpr float kTwoPiF = 6.28318530717958647692f;
+constexpr float kMaxValidCoord = 50000.0f;
+constexpr float kMaxValidVel = 250.0f;
 
 struct Writer {
     std::vector<std::uint8_t> buf;
@@ -168,6 +172,11 @@ float lerp_angle_deg(float a, float b, float t) {
     return normalize_deg(a + wrap_deg_delta(b - a) * t);
 }
 
+bool valid_vec3_bounds(const Vec3f& v, float limit) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
+           std::fabs(v.x) <= limit && std::fabs(v.y) <= limit && std::fabs(v.z) <= limit;
+}
+
 float dist_sq(const Vec3f& a, const Vec3f& b) {
     const float dx = b.x - a.x;
     const float dy = b.y - a.y;
@@ -216,92 +225,145 @@ std::uint32_t generate_session_id() {
 } // namespace
 
 // -----------------------------------------------------------------------------
-// PeerInterpolator
+// Radian Angle Math & PeerInterpolator
 // -----------------------------------------------------------------------------
 
+float NormalizeHeadingRad(float rad) {
+    if (!std::isfinite(rad)) return 0.0f;
+    rad = std::fmod(rad, kTwoPiF);
+    if (rad < 0.0f) rad += kTwoPiF;
+    return rad;
+}
+
+float WrapHeadingDeltaRad(float deltaRad) {
+    if (!std::isfinite(deltaRad)) return 0.0f;
+    while (deltaRad > kPiF) deltaRad -= kTwoPiF;
+    while (deltaRad < -kPiF) deltaRad += kTwoPiF;
+    return deltaRad;
+}
+
+float LerpHeadingRad(float a, float b, float t) {
+    return NormalizeHeadingRad(a + WrapHeadingDeltaRad(b - a) * t);
+}
+
 void PeerInterpolator::Reset() {
-    hasPrev_ = false;
-    hasCurr_ = false;
-    prev_ = {};
-    curr_ = {};
-    prevMs_ = 0;
-    currMs_ = 0;
+    head_ = 0;
+    count_ = 0;
+}
+
+void PeerInterpolator::SetInterpDelayMs(std::uint64_t delayMs) {
+    interpDelayMs_ = std::clamp<std::uint64_t>(delayMs, 0, 250);
 }
 
 void PeerInterpolator::PushSnapshot(const PlayerState& state, std::uint64_t arrivalMs) {
-    if (hasCurr_ && state.sequence != 0 && curr_.sequence != 0 &&
-        static_cast<std::int32_t>(state.sequence - curr_.sequence) <= 0) {
-        return; // Drop out-of-order / duplicate snapshot.
+    PlayerState clean = state;
+    clean.heading = NormalizeHeadingRad(clean.heading);
+
+    if (count_ > 0) {
+        const Snapshot& latest = buffer_[(head_ + count_ - 1) % kMaxSnapshots];
+        if (clean.sequence != 0 && latest.state.sequence != 0 &&
+            static_cast<std::int32_t>(clean.sequence - latest.state.sequence) <= 0) {
+            return; // Drop out-of-order / duplicate snapshot.
+        }
+        // Snap cleanly on large teleports or vehicle enter/exit transitions.
+        const bool teleported = dist_sq(latest.state.pos, clean.pos) > kTeleportSnapDistSq;
+        const bool vehChanged = ((latest.state.flags & PlayerFlags::kInVehicle) !=
+                                 (clean.flags & PlayerFlags::kInVehicle));
+        if (teleported || vehChanged) {
+            head_ = 0;
+            count_ = 1;
+            buffer_[0] = {clean, arrivalMs};
+            return;
+        }
+        // Ensure monotonic arrival timestamps inside the buffer.
+        if (arrivalMs < latest.arrivalMs) {
+            arrivalMs = latest.arrivalMs;
+        }
     }
-    if (!hasCurr_) {
-        curr_ = state;
-        currMs_ = arrivalMs;
-        hasCurr_ = true;
-        return;
+
+    if (count_ < kMaxSnapshots) {
+        buffer_[(head_ + count_) % kMaxSnapshots] = {clean, arrivalMs};
+        ++count_;
+    } else {
+        buffer_[head_] = {clean, arrivalMs};
+        head_ = (head_ + 1) % kMaxSnapshots;
     }
-    // Snap cleanly on large teleports or vehicle state transitions.
-    const bool teleported = dist_sq(curr_.pos, state.pos) > kTeleportSnapDistSq;
-    const bool vehChanged = ((curr_.flags & PlayerFlags::kInVehicle) != (state.flags & PlayerFlags::kInVehicle));
-    if (teleported || vehChanged) {
-        prev_ = state;
-        prevMs_ = arrivalMs;
-        curr_ = state;
-        currMs_ = arrivalMs;
-        hasPrev_ = true;
-        return;
-    }
-    prev_ = curr_;
-    prevMs_ = currMs_;
-    curr_ = state;
-    currMs_ = arrivalMs;
-    hasPrev_ = true;
 }
 
 bool PeerInterpolator::Sample(std::uint64_t nowMs, PlayerState& out) const {
-    if (!hasCurr_) return false;
-    out = curr_;
+    if (count_ == 0) return false;
 
-    if (!hasPrev_ || currMs_ <= prevMs_) {
-        // Pure velocity extrapolation for a single snapshot.
-        const std::uint64_t dtMs = nowMs > currMs_ ? std::min<std::uint64_t>(nowMs - currMs_, kMaxExtrapMs) : 0;
-        const float dt = static_cast<float>(dtMs) * 0.001f;
-        out.pos = {curr_.pos.x + curr_.vel.x * dt, curr_.pos.y + curr_.vel.y * dt, curr_.pos.z + curr_.vel.z * dt};
-        if (curr_.flags & PlayerFlags::kInVehicle) {
-            out.vehPos = {curr_.vehPos.x + curr_.vehVel.x * dt,
-                          curr_.vehPos.y + curr_.vehVel.y * dt,
-                          curr_.vehPos.z + curr_.vehVel.z * dt};
+    const auto at = [&](std::size_t idx) -> const Snapshot& {
+        return buffer_[(head_ + idx) % kMaxSnapshots];
+    };
+
+    const Snapshot& newest = at(count_ - 1);
+    const std::uint64_t renderMs = nowMs > interpDelayMs_ ? (nowMs - interpDelayMs_) : 0;
+
+    // Case 1: Only one snapshot or render time is before the oldest buffered snapshot.
+    if (count_ == 1) {
+        out = newest.state;
+        if (nowMs > newest.arrivalMs) {
+            const std::uint64_t extrapMs = std::min<std::uint64_t>(nowMs - newest.arrivalMs, kMaxExtrapMs);
+            const float dt = static_cast<float>(extrapMs) * 0.001f;
+            const float damp = extrapMs > 90 ? std::max(0.25f, 1.0f - static_cast<float>(extrapMs - 90) / 120.0f) : 1.0f;
+            out.pos = {newest.state.pos.x + newest.state.vel.x * dt * damp,
+                       newest.state.pos.y + newest.state.vel.y * dt * damp,
+                       newest.state.pos.z + newest.state.vel.z * dt * damp};
+            if (newest.state.flags & PlayerFlags::kInVehicle) {
+                out.vehPos = {newest.state.vehPos.x + newest.state.vehVel.x * dt * damp,
+                              newest.state.vehPos.y + newest.state.vehVel.y * dt * damp,
+                              newest.state.vehPos.z + newest.state.vehVel.z * dt * damp};
+            }
         }
         return true;
     }
 
-    const std::uint64_t spanMs = std::clamp<std::uint64_t>(currMs_ - prevMs_, 10, 250);
-    // Render slightly behind latest arrival (one interval) for jitter-free interpolation.
-    const std::uint64_t elapsed = nowMs > currMs_ ? (nowMs - currMs_) : 0;
-    if (elapsed < spanMs) {
-        const float t = static_cast<float>(elapsed) / static_cast<float>(spanMs);
-        out.pos = lerp_vec3(prev_.pos, curr_.pos, t);
-        out.vel = lerp_vec3(prev_.vel, curr_.vel, t);
-        out.heading = lerp_angle_deg(prev_.heading, curr_.heading, t);
-        out.moveBlend = lerp(prev_.moveBlend, curr_.moveBlend, t);
-        out.aimTarget = lerp_vec3(prev_.aimTarget, curr_.aimTarget, t);
-        if (curr_.flags & PlayerFlags::kInVehicle) {
-            out.vehPos = lerp_vec3(prev_.vehPos, curr_.vehPos, t);
-            out.vehVel = lerp_vec3(prev_.vehVel, curr_.vehVel, t);
-            out.vehRot = {
-                lerp_angle_deg(prev_.vehRot.x, curr_.vehRot.x, t),
-                lerp_angle_deg(prev_.vehRot.y, curr_.vehRot.y, t),
-                lerp_angle_deg(prev_.vehRot.z, curr_.vehRot.z, t)
-            };
+    if (renderMs <= at(0).arrivalMs) {
+        out = at(0).state;
+        return true;
+    }
+
+    // Case 2: renderMs falls within buffered snapshots -> interpolate between bracketing pair [a, b].
+    if (renderMs <= newest.arrivalMs) {
+        for (std::size_t i = count_ - 1; i > 0; --i) {
+            const Snapshot& a = at(i - 1);
+            const Snapshot& b = at(i);
+            if (renderMs >= a.arrivalMs && renderMs <= b.arrivalMs) {
+                out = b.state;
+                const std::uint64_t span = b.arrivalMs - a.arrivalMs;
+                const float t = span > 0 ? std::clamp(static_cast<float>(renderMs - a.arrivalMs) / static_cast<float>(span), 0.0f, 1.0f) : 1.0f;
+                out.pos = lerp_vec3(a.state.pos, b.state.pos, t);
+                out.vel = lerp_vec3(a.state.vel, b.state.vel, t);
+                out.heading = LerpHeadingRad(a.state.heading, b.state.heading, t);
+                out.moveBlend = lerp(a.state.moveBlend, b.state.moveBlend, t);
+                out.aimTarget = lerp_vec3(a.state.aimTarget, b.state.aimTarget, t);
+                if (b.state.flags & PlayerFlags::kInVehicle) {
+                    out.vehPos = lerp_vec3(a.state.vehPos, b.state.vehPos, t);
+                    out.vehVel = lerp_vec3(a.state.vehVel, b.state.vehVel, t);
+                    out.vehRot = {
+                        lerp_angle_deg(a.state.vehRot.x, b.state.vehRot.x, t),
+                        lerp_angle_deg(a.state.vehRot.y, b.state.vehRot.y, t),
+                        lerp_angle_deg(a.state.vehRot.z, b.state.vehRot.z, t)
+                    };
+                }
+                return true;
+            }
         }
-    } else {
-        const std::uint64_t extrapMs = std::min<std::uint64_t>(elapsed - spanMs, kMaxExtrapMs);
-        const float dt = static_cast<float>(extrapMs) * 0.001f;
-        out.pos = {curr_.pos.x + curr_.vel.x * dt, curr_.pos.y + curr_.vel.y * dt, curr_.pos.z + curr_.vel.z * dt};
-        if (curr_.flags & PlayerFlags::kInVehicle) {
-            out.vehPos = {curr_.vehPos.x + curr_.vehVel.x * dt,
-                          curr_.vehPos.y + curr_.vehVel.y * dt,
-                          curr_.vehPos.z + curr_.vehVel.z * dt};
-        }
+    }
+
+    // Case 3: renderMs is ahead of newest snapshot (packet loss or latency spike) -> damped dead-reckoning.
+    out = newest.state;
+    const std::uint64_t extrapMs = std::min<std::uint64_t>(renderMs - newest.arrivalMs, kMaxExtrapMs);
+    const float dt = static_cast<float>(extrapMs) * 0.001f;
+    const float damp = extrapMs > 90 ? std::max(0.25f, 1.0f - static_cast<float>(extrapMs - 90) / 120.0f) : 1.0f;
+    out.pos = {newest.state.pos.x + newest.state.vel.x * dt * damp,
+               newest.state.pos.y + newest.state.vel.y * dt * damp,
+               newest.state.pos.z + newest.state.vel.z * dt * damp};
+    if (newest.state.flags & PlayerFlags::kInVehicle) {
+        out.vehPos = {newest.state.vehPos.x + newest.state.vehVel.x * dt * damp,
+                      newest.state.vehPos.y + newest.state.vehVel.y * dt * damp,
+                      newest.state.vehPos.z + newest.state.vehVel.z * dt * damp};
     }
     return true;
 }
@@ -312,14 +374,16 @@ bool PeerInterpolator::Sample(std::uint64_t nowMs, PlayerState& out) const {
 
 std::vector<std::uint8_t> EncodePlayerState(std::uint32_t sessionId, const PlayerState& s) {
     Writer w;
-    w.buf.reserve(128);
+    w.buf.reserve(144);
     w.header(PacketType::PlayerState, sessionId);
     w.u8(s.slot);
     w.u32(s.sequence);
+    w.u64(s.timestampMs);
     w.u32(s.flags);
+    w.u8(static_cast<std::uint8_t>(s.animState));
     w.vec3(s.pos);
     w.vec3(s.vel);
-    w.f32(s.heading);
+    w.f32(NormalizeHeadingRad(s.heading));
     w.f32(s.moveBlend);
     w.vec3(s.aimTarget);
     w.u32(s.weaponHash);
@@ -345,17 +409,25 @@ bool DecodePlayerState(const std::uint8_t* data, std::size_t size, std::uint32_t
     PacketType type{};
     if (!r.header(type, sessionId) || type != PacketType::PlayerState) return false;
     PlayerState s{};
+    std::uint8_t rawAnim = 0;
     if (!r.u8(s.slot) || s.slot >= kMaxPlayers) return false;
-    if (!r.u32(s.sequence) || !r.u32(s.flags) || !r.vec3(s.pos) || !r.vec3(s.vel) ||
+    if (!r.u32(s.sequence) || !r.u64(s.timestampMs) || !r.u32(s.flags) || !r.u8(rawAnim) ||
+        !r.vec3(s.pos) || !r.vec3(s.vel) ||
         !r.f32(s.heading) || !r.f32(s.moveBlend) || !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
         !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash) || !r.u32(s.charHash) || !r.u32(s.outfitHash)) {
         return false;
     }
+    if (rawAnim > static_cast<std::uint8_t>(AnimState::InVehicle)) return false;
+    if (!valid_vec3_bounds(s.pos, kMaxValidCoord) || !valid_vec3_bounds(s.vel, kMaxValidVel)) return false;
+    s.animState = static_cast<AnimState>(rawAnim);
+    s.heading = NormalizeHeadingRad(s.heading);
+    s.moveBlend = std::clamp(s.moveBlend, 0.0f, 3.0f);
     if (s.flags & PlayerFlags::kInVehicle) {
         if (!r.u32(s.vehNetId) || !r.u32(s.vehModel) || !r.i8(s.vehSeat) ||
             !r.vec3(s.vehPos) || !r.vec3(s.vehRot) || !r.vec3(s.vehVel)) {
             return false;
         }
+        if (!valid_vec3_bounds(s.vehPos, kMaxValidCoord) || !valid_vec3_bounds(s.vehVel, kMaxValidVel)) return false;
     }
     out = s;
     return true;
@@ -1347,6 +1419,8 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
         PlayerState outgoing = localState;
         outgoing.slot = localSlot_;
         outgoing.sequence = ++txStateSeq_;
+        outgoing.timestampMs = nowMs;
+        outgoing.heading = NormalizeHeadingRad(outgoing.heading);
         peers_[localSlot_].hasState = true;
         peers_[localSlot_].latestState = outgoing;
         peers_[localSlot_].lastSeenMs = nowMs;

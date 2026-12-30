@@ -11,7 +11,7 @@
 namespace coop_p2p {
 
 inline constexpr std::uint32_t kProtocolMagic = 0x50325034u; // "4P2P"
-inline constexpr std::uint16_t kProtocolVersion = 1;
+inline constexpr std::uint16_t kProtocolVersion = 2;
 inline constexpr std::uint16_t kDefaultPort = 7777;
 inline constexpr int kMaxPlayers = 4; // Slot 0 = Host (P1), Slots 1..3 = Peers (P2..P4)
 inline constexpr int kMaxRemoteSlots = 3;
@@ -42,25 +42,46 @@ struct Vec3f {
 };
 
 namespace PlayerFlags {
-inline constexpr std::uint32_t kInVehicle  = 1u << 0;
-inline constexpr std::uint32_t kIsDriver   = 1u << 1;
-inline constexpr std::uint32_t kIsAiming   = 1u << 2;
-inline constexpr std::uint32_t kIsFiring   = 1u << 3;
-inline constexpr std::uint32_t kIsDead     = 1u << 4;
+inline constexpr std::uint32_t kInVehicle   = 1u << 0;
+inline constexpr std::uint32_t kIsDriver    = 1u << 1;
+inline constexpr std::uint32_t kIsAiming    = 1u << 2;
+inline constexpr std::uint32_t kIsFiring    = 1u << 3;
+inline constexpr std::uint32_t kIsDead      = 1u << 4;
 inline constexpr std::uint32_t kIsSprinting = 1u << 5;
-inline constexpr std::uint32_t kIsWalking  = 1u << 6;
-inline constexpr std::uint32_t kIsJumping  = 1u << 7;
-inline constexpr std::uint32_t kIsRagdoll  = 1u << 8;
+inline constexpr std::uint32_t kIsWalking   = 1u << 6;
+inline constexpr std::uint32_t kIsJumping   = 1u << 7;
+inline constexpr std::uint32_t kIsRagdoll   = 1u << 8;
 inline constexpr std::uint32_t kIsCrouching = 1u << 9;
+inline constexpr std::uint32_t kIsRunning   = 1u << 10;
+inline constexpr std::uint32_t kIsFalling   = 1u << 11;
+inline constexpr std::uint32_t kIsMelee     = 1u << 12;
 } // namespace PlayerFlags
+
+enum class AnimState : std::uint8_t {
+    Idle      = 0,
+    Walk      = 1,
+    Run       = 2,
+    Sprint    = 3,
+    Jump      = 4,
+    Fall      = 5,
+    Land      = 6,
+    Crouch    = 7,
+    Aim       = 8,
+    Combat    = 9,
+    Ragdoll   = 10,
+    Dead      = 11,
+    InVehicle = 12
+};
 
 struct PlayerState {
     std::uint8_t slot = 0; // 0..3
     std::uint32_t sequence = 0;
+    std::uint64_t timestampMs = 0; // Sender monotonic timestamp (ms)
     std::uint32_t flags = 0;
+    AnimState animState = AnimState::Idle;
     Vec3f pos{};
     Vec3f vel{};
-    float heading = 0.0f;
+    float heading = 0.0f; // RADIANS [0, 2*pi), matching GTA VI build 1794606036 GET_ENTITY_HEADING
     float moveBlend = 0.0f;
     Vec3f aimTarget{};
     std::uint32_t weaponHash = 0;
@@ -156,21 +177,35 @@ struct DiscoveredHost {
     std::uint64_t lastSeenMs = 0;
 };
 
-// Smoothly interpolates and extrapolates remote peer transforms between 30Hz snapshots.
+// Timestamped snapshot ring buffer that smoothly interpolates and extrapolates
+// remote peer transforms (position, velocity, radian heading, moveBlend) between updates.
 class PeerInterpolator {
 public:
+    static constexpr std::size_t kMaxSnapshots = 16;
+    static constexpr std::uint64_t kDefaultInterpDelayMs = 45;
+
     void Reset();
+    void SetInterpDelayMs(std::uint64_t delayMs);
+    std::uint64_t InterpDelayMs() const { return interpDelayMs_; }
+    std::size_t BufferedCount() const { return count_; }
     void PushSnapshot(const PlayerState& state, std::uint64_t arrivalMs);
     bool Sample(std::uint64_t nowMs, PlayerState& out) const;
 
 private:
-    bool hasPrev_ = false;
-    bool hasCurr_ = false;
-    PlayerState prev_{};
-    PlayerState curr_{};
-    std::uint64_t prevMs_ = 0;
-    std::uint64_t currMs_ = 0;
+    struct Snapshot {
+        PlayerState state{};
+        std::uint64_t arrivalMs = 0;
+    };
+
+    std::array<Snapshot, kMaxSnapshots> buffer_{};
+    std::size_t head_ = 0; // Index of oldest snapshot
+    std::size_t count_ = 0;
+    std::uint64_t interpDelayMs_ = kDefaultInterpDelayMs;
 };
+
+float NormalizeHeadingRad(float rad);
+float WrapHeadingDeltaRad(float deltaRad);
+float LerpHeadingRad(float a, float b, float t);
 
 // Serialization helpers (exposed for unit tests).
 std::vector<std::uint8_t> EncodePlayerState(std::uint32_t sessionId, const PlayerState& state);

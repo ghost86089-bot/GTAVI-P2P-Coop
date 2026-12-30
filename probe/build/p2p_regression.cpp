@@ -1,32 +1,46 @@
 #include "../coop_p2p.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <thread>
 #include <chrono>
+#include <vector>
 
 namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 6.28318530717958647692f;
 
 bool nearf(float a, float b, float eps = 0.05f) {
     return std::fabs(a - b) <= eps;
 }
 
-bool test_wire_encoding() {
+float dist3(const coop_p2p::Vec3f& a, const coop_p2p::Vec3f& b) {
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float dz = b.z - a.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+bool test_wire_encoding_and_validation() {
     coop_p2p::PlayerState in{};
     in.slot = 2;
     in.sequence = 42;
+    in.timestampMs = 123456789ull;
     in.flags = coop_p2p::PlayerFlags::kInVehicle | coop_p2p::PlayerFlags::kIsDriver | coop_p2p::PlayerFlags::kIsAiming;
+    in.animState = coop_p2p::AnimState::InVehicle;
     in.pos = {100.5f, -250.25f, 18.75f};
     in.vel = {12.0f, -4.5f, 0.25f};
-    in.heading = 275.5f;
+    in.heading = 4.75f; // radians
     in.moveBlend = 2.25f;
     in.aimTarget = {140.0f, -200.0f, 19.5f};
     in.weaponHash = 0x1B06D571u;
     in.ammo = 64;
     in.health = 185;
     in.maxHealth = 200;
-    in.modelHash = 0xDEADBEEFu;
-    in.charHash = 0x11223344u;
+    in.modelHash = 0x3F959856u;
+    in.charHash = 0xD058819Fu;
     in.outfitHash = 0x55667788u;
     in.vehNetId = 999;
     in.vehModel = 0xCAFEBABEu;
@@ -39,13 +53,20 @@ bool test_wire_encoding() {
     std::uint32_t sid = 0;
     coop_p2p::PlayerState out{};
     if (!coop_p2p::DecodePlayerState(bytes.data(), bytes.size(), sid, out)) return false;
-    if (sid != 0x12345678u || out.slot != 2 || out.sequence != 42 || out.flags != in.flags) return false;
-    if (!nearf(out.pos.x, in.pos.x) || !nearf(out.heading, in.heading) || !nearf(out.moveBlend, in.moveBlend) ||
+    if (sid != 0x12345678u || out.slot != 2 || out.sequence != 42 || out.timestampMs != in.timestampMs ||
+        out.flags != in.flags || out.animState != coop_p2p::AnimState::InVehicle) return false;
+    if (!nearf(out.pos.x, in.pos.x) || !nearf(out.heading, in.heading, 0.001f) || !nearf(out.moveBlend, in.moveBlend) ||
         out.charHash != in.charHash || out.outfitHash != in.outfitHash ||
         out.vehSeat != -1 || out.vehModel != in.vehModel) return false;
 
     // Truncated packet must fail cleanly.
     if (coop_p2p::DecodePlayerState(bytes.data(), bytes.size() - 5, sid, out)) return false;
+
+    // Out-of-bounds position must be rejected by packet validator.
+    coop_p2p::PlayerState bad = in;
+    bad.pos = {999999.0f, 0.0f, 0.0f};
+    const auto badBytes = coop_p2p::EncodePlayerState(0x12345678u, bad);
+    if (coop_p2p::DecodePlayerState(badBytes.data(), badBytes.size(), sid, out)) return false;
 
     coop_p2p::WorldState ws{14, 35, 22, 3, 0xABCD1234u};
     const auto wbytes = coop_p2p::EncodeWorldState(0x12345678u, ws);
@@ -56,41 +77,275 @@ bool test_wire_encoding() {
     return true;
 }
 
-bool test_interpolator() {
+// Scenario 7: Player rotation in radians (including 0 <-> 2*pi wrap-around) + teleport snap.
+bool test_rotation_and_interpolator() {
     coop_p2p::PeerInterpolator interp;
+    interp.SetInterpDelayMs(50);
+
     coop_p2p::PlayerState s1{};
     s1.sequence = 1;
+    s1.timestampMs = 1000;
     s1.pos = {0.0f, 0.0f, 0.0f};
-    s1.vel = {10.0f, 0.0f, 0.0f};
-    s1.heading = 350.0f;
+    s1.vel = {5.0f, 0.0f, 0.0f};
+    s1.heading = kTwoPi - 0.18f; // ~6.103 rad (~350 deg)
 
     coop_p2p::PlayerState s2{};
     s2.sequence = 2;
-    s2.pos = {10.0f, 0.0f, 0.0f};
-    s2.vel = {10.0f, 0.0f, 0.0f};
-    s2.heading = 10.0f;
+    s2.timestampMs = 1100;
+    s2.pos = {0.5f, 0.0f, 0.0f};
+    s2.vel = {5.0f, 0.0f, 0.0f};
+    s2.heading = 0.18f; // ~10 deg
 
     interp.PushSnapshot(s1, 1000);
     interp.PushSnapshot(s2, 1100);
 
+    // At nowMs=1100, renderMs = 1100 - 50 = 1050 (exact midpoint of [1000, 1100]).
     coop_p2p::PlayerState mid{};
-    if (!interp.Sample(1150, mid)) return false; // 50% of 100ms span
-    if (!nearf(mid.pos.x, 5.0f)) return false;
-    // Shortest-path angle between 350 and 10 is 0 (or 360).
-    if (!(nearf(mid.heading, 0.0f, 1.0f) || nearf(mid.heading, 360.0f, 1.0f))) return false;
+    if (!interp.Sample(1100, mid)) return false;
+    if (!nearf(mid.pos.x, 0.25f, 0.02f)) return false;
+    // Shortest-path radian midpoint between (2*pi - 0.18) and 0.18 is 0.0 (or 2*pi).
+    const float hdgErr = std::fabs(coop_p2p::WrapHeadingDeltaRad(mid.heading - 0.0f));
+    if (hdgErr > 0.02f) {
+        std::fprintf(stderr, "Radian wrap interpolation failed: heading=%.4f err=%.4f\n", mid.heading, hdgErr);
+        return false;
+    }
 
-    // Teleport (>15m) should snap immediately.
+    // Out-of-order sequence must be dropped.
+    coop_p2p::PlayerState stale = s1;
+    stale.pos = {-99.0f, 0.0f, 0.0f};
+    interp.PushSnapshot(stale, 1120);
+    if (interp.BufferedCount() != 2) return false;
+
+    // Teleport (>10m) should snap immediately.
     coop_p2p::PlayerState s3{};
     s3.sequence = 3;
+    s3.timestampMs = 1200;
     s3.pos = {500.0f, 500.0f, 10.0f};
-    s3.heading = 90.0f;
+    s3.heading = 1.5708f;
     interp.PushSnapshot(s3, 1200);
     coop_p2p::PlayerState snapped{};
     if (!interp.Sample(1200, snapped)) return false;
-    if (!nearf(snapped.pos.x, 500.0f) || !nearf(snapped.pos.y, 500.0f)) return false;
+    if (!nearf(snapped.pos.x, 500.0f) || !nearf(snapped.pos.y, 500.0f) || !nearf(snapped.heading, 1.5708f, 0.02f)) return false;
+
+    std::printf("  [PASS] Scenario 7: Radian rotation wrap & teleport snap (hdgErr=%.4f rad)\n", hdgErr);
     return true;
 }
 
+// Scenarios 1, 2, 3, 4, 5, 6, 8: Full two-player lifecycle (join, distinct spawns, host moving,
+// guest moving, walk/run/sprint, jump/fall/land, disconnect & reconnect).
+bool test_two_player_positioning_and_animations() {
+    coop_p2p::Session host, guest;
+    std::uint64_t now = 10000;
+
+    if (!host.StartHost(0, "HostP1", now)) return false;
+    const std::uint16_t port = host.BoundPort();
+    if (port == 0) return false;
+    if (!guest.StartClient("127.0.0.1", port, "GuestP2", now)) return false;
+
+    // Scenario 1 & 2: Distinct spawn locations.
+    coop_p2p::PlayerState stHost{}, stGuest{};
+    stHost.pos = {-2755.25f, -2917.17f, 12.30f};
+    stHost.heading = 1.25f;
+    stGuest.pos = {-2690.50f, -2840.80f, 14.10f};
+    stGuest.heading = 4.50f;
+
+    for (int i = 0; i < 20; ++i) {
+        now += 33;
+        host.Poll(now, stHost, 30);
+        guest.Poll(now, stGuest, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (!guest.IsConnected() || host.ConnectedPlayerCount() != 2) return false;
+
+    coop_p2p::PlayerState obsHost{}, obsGuest{};
+    if (!guest.SampleRemotePeer(0, now, obsHost) || !host.SampleRemotePeer(1, now, obsGuest)) return false;
+    const float spawnErrHost = dist3(obsHost.pos, stHost.pos);
+    const float spawnErrGuest = dist3(obsGuest.pos, stGuest.pos);
+    if (spawnErrHost > 0.05f || spawnErrGuest > 0.05f) {
+        std::fprintf(stderr, "Spawn position error too high: host=%.3fm guest=%.3fm\n", spawnErrHost, spawnErrGuest);
+        return false;
+    }
+    std::printf("  [PASS] Scenarios 1 & 2: Two players join & distinct spawns (err host=%.3fm guest=%.3fm)\n",
+                spawnErrHost, spawnErrGuest);
+
+    // Scenario 3 & 5: Host moves (Walk -> Run -> Sprint) while Guest observes.
+    float maxHostMoveErr = 0.0f;
+    bool sawWalk = false, sawRun = false, sawSprint = false;
+    for (int step = 1; step <= 30; ++step) {
+        now += 33;
+        const float dt = 0.033f;
+        float speed = 1.6f;
+        if (step <= 10) {
+            speed = 1.6f;
+            stHost.animState = coop_p2p::AnimState::Walk;
+            stHost.flags = coop_p2p::PlayerFlags::kIsWalking;
+            stHost.moveBlend = 1.0f;
+        } else if (step <= 20) {
+            speed = 3.5f;
+            stHost.animState = coop_p2p::AnimState::Run;
+            stHost.flags = coop_p2p::PlayerFlags::kIsRunning;
+            stHost.moveBlend = 2.1f;
+        } else {
+            speed = 6.0f;
+            stHost.animState = coop_p2p::AnimState::Sprint;
+            stHost.flags = coop_p2p::PlayerFlags::kIsSprinting;
+            stHost.moveBlend = 3.0f;
+        }
+        stHost.vel = {speed, 0.0f, 0.0f};
+        stHost.pos.x += speed * dt;
+        stHost.heading = 4.7124f; // East (+X) in GTA VI radians
+
+        host.Poll(now, stHost, 30);
+        guest.Poll(now, stGuest, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+
+        // Sample with render time matching interpolation buffer (~45ms behind).
+        if (step >= 4 && guest.SampleRemotePeer(0, now, obsHost)) {
+            if (obsHost.animState == coop_p2p::AnimState::Walk) sawWalk = true;
+            if (obsHost.animState == coop_p2p::AnimState::Run) sawRun = true;
+            if (obsHost.animState == coop_p2p::AnimState::Sprint) sawSprint = true;
+            // Expected position ~45ms ago along velocity.
+            const coop_p2p::Vec3f expected{stHost.pos.x - speed * 0.045f, stHost.pos.y, stHost.pos.z};
+            maxHostMoveErr = std::max(maxHostMoveErr, dist3(obsHost.pos, expected));
+        }
+    }
+    if (!sawWalk || !sawRun || !sawSprint || maxHostMoveErr > 0.35f) {
+        std::fprintf(stderr, "Host movement/anim sync failed: walk=%d run=%d sprint=%d maxErr=%.3fm\n",
+                     sawWalk, sawRun, sawSprint, maxHostMoveErr);
+        return false;
+    }
+    std::printf("  [PASS] Scenarios 3 & 5: Host Walk/Run/Sprint observed by Guest (maxErr=%.3fm)\n", maxHostMoveErr);
+
+    // Scenario 4 & 6: Guest moves + Jump -> Fall -> Land while Host observes.
+    float maxGuestMoveErr = 0.0f;
+    bool sawJump = false, sawFall = false, sawLand = false;
+    for (int step = 1; step <= 24; ++step) {
+        now += 33;
+        const float dt = 0.033f;
+        stGuest.vel = {0.0f, 3.0f, 0.0f};
+        if (step <= 6) {
+            stGuest.animState = coop_p2p::AnimState::Jump;
+            stGuest.flags = coop_p2p::PlayerFlags::kIsJumping;
+            stGuest.vel.z = 3.5f;
+        } else if (step <= 14) {
+            stGuest.animState = coop_p2p::AnimState::Fall;
+            stGuest.flags = coop_p2p::PlayerFlags::kIsFalling;
+            stGuest.vel.z = -3.0f;
+        } else if (step <= 19) {
+            stGuest.animState = coop_p2p::AnimState::Land;
+            stGuest.flags = 0;
+            stGuest.vel.z = 0.0f;
+        } else {
+            stGuest.animState = coop_p2p::AnimState::Idle;
+            stGuest.flags = 0;
+            stGuest.vel = {0.0f, 0.0f, 0.0f};
+        }
+        stGuest.pos.x += stGuest.vel.x * dt;
+        stGuest.pos.y += stGuest.vel.y * dt;
+        stGuest.pos.z += stGuest.vel.z * dt;
+
+        host.Poll(now, stHost, 30);
+        guest.Poll(now, stGuest, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+
+        if (step >= 4 && host.SampleRemotePeer(1, now, obsGuest)) {
+            if (obsGuest.animState == coop_p2p::AnimState::Jump) sawJump = true;
+            if (obsGuest.animState == coop_p2p::AnimState::Fall) sawFall = true;
+            if (obsGuest.animState == coop_p2p::AnimState::Land) sawLand = true;
+            const coop_p2p::Vec3f expected{
+                stGuest.pos.x - stGuest.vel.x * 0.045f,
+                stGuest.pos.y - stGuest.vel.y * 0.045f,
+                stGuest.pos.z - stGuest.vel.z * 0.045f
+            };
+            maxGuestMoveErr = std::max(maxGuestMoveErr, dist3(obsGuest.pos, expected));
+        }
+    }
+    if (!sawJump || !sawFall || !sawLand || maxGuestMoveErr > 0.45f) {
+        std::fprintf(stderr, "Guest move/jump/land sync failed: jump=%d fall=%d land=%d maxErr=%.3fm\n",
+                     sawJump, sawFall, sawLand, maxGuestMoveErr);
+        return false;
+    }
+    std::printf("  [PASS] Scenarios 4 & 6: Guest move + Jump/Fall/Land observed by Host (maxErr=%.3fm)\n", maxGuestMoveErr);
+
+    // Scenario 8: Disconnect & Reconnect.
+    guest.Stop();
+    for (int i = 0; i < 6; ++i) {
+        now += 33;
+        host.Poll(now, stHost, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (host.ConnectedPlayerCount() != 1) return false;
+
+    stGuest.pos = {-2500.0f, -2500.0f, 15.0f};
+    if (!guest.StartClient("127.0.0.1", port, "GuestP2_Rejoined", now)) return false;
+    for (int i = 0; i < 20; ++i) {
+        now += 33;
+        host.Poll(now, stHost, 30);
+        guest.Poll(now, stGuest, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (!guest.IsConnected() || host.ConnectedPlayerCount() != 2) return false;
+    if (!host.SampleRemotePeer(1, now, obsGuest) || dist3(obsGuest.pos, stGuest.pos) > 0.1f) return false;
+    std::printf("  [PASS] Scenario 8: Disconnect and clean reconnect verified\n");
+
+    guest.Stop();
+    host.Stop();
+    return true;
+}
+
+// Scenario 10: Network latency (jitter 35-65ms) and 20% packet loss with measured position error.
+bool test_latency_and_packet_loss() {
+    coop_p2p::PeerInterpolator interp;
+    interp.SetInterpDelayMs(55);
+
+    const float vx = 4.0f; // 4 m/s run speed
+    const float vy = 2.0f;
+    float sumErr = 0.0f;
+    float maxErr = 0.0f;
+    int samples = 0;
+
+    for (int tick = 0; tick < 60; ++tick) {
+        const std::uint64_t sendMs = 5000 + static_cast<std::uint64_t>(tick) * 33;
+        const float tSec = static_cast<float>(tick) * 0.033f;
+
+        // Drop every 5th packet (20% packet loss).
+        if (tick % 5 != 2) {
+            coop_p2p::PlayerState s{};
+            s.sequence = static_cast<std::uint32_t>(tick + 1);
+            s.timestampMs = sendMs;
+            s.pos = {vx * tSec, vy * tSec, 10.0f};
+            s.vel = {vx, vy, 0.0f};
+            s.heading = coop_p2p::NormalizeHeadingRad(std::atan2(-vx, vy));
+            s.animState = coop_p2p::AnimState::Run;
+            // Simulated jitter: 40ms +/- 12ms.
+            const std::uint64_t latencyMs = 40 + static_cast<std::uint64_t>((tick * 17) % 25);
+            interp.PushSnapshot(s, sendMs + latencyMs);
+        }
+
+        if (tick >= 5) {
+            const std::uint64_t evalMs = sendMs + 55;
+            coop_p2p::PlayerState est{};
+            if (!interp.Sample(evalMs, est)) return false;
+            // Ground truth at (evalMs - interpDelay - avgLatency) ~= sendMs - 40ms.
+            const float truthSec = std::max(0.0f, static_cast<float>(evalMs - 55 - 52 - 5000) * 0.001f);
+            const coop_p2p::Vec3f truth{vx * truthSec, vy * truthSec, 10.0f};
+            const float err = dist3(est.pos, truth);
+            sumErr += err;
+            maxErr = std::max(maxErr, err);
+            ++samples;
+        }
+    }
+
+    const float meanErr = samples > 0 ? (sumErr / static_cast<float>(samples)) : 999.0f;
+    if (meanErr > 0.20f || maxErr > 0.35f) {
+        std::fprintf(stderr, "Latency/loss test error too high: mean=%.3fm max=%.3fm\n", meanErr, maxErr);
+        return false;
+    }
+    std::printf("  [PASS] Scenario 10: Jitter + 20%% packet loss (meanErr=%.3fm, maxErr=%.3fm)\n", meanErr, maxErr);
+    return true;
+}
+
+// Scenario 9: Four-player simultaneous synchronization (loopback Host + 3 Clients + 5th rejection).
 bool test_four_player_loopback_session() {
     coop_p2p::Session host, c1, c2, c3, c4;
     std::uint64_t now = 10000;
@@ -111,6 +366,10 @@ bool test_four_player_loopback_session() {
 
     for (int step = 0; step < 25; ++step) {
         now += 40;
+        stHost.pos.x += 0.1f;
+        st1.pos.y += 0.1f;
+        st2.pos.x -= 0.1f;
+        st3.pos.y -= 0.1f;
         host.Poll(now, stHost, 30);
         c1.Poll(now, st1, 30);
         c2.Poll(now, st2, 30);
@@ -131,15 +390,19 @@ bool test_four_player_loopback_session() {
     }
     if (c4.IsConnected() || c4.IsActive()) return false;
 
-    // Verify P2P state relay: Client 1 receives Host (slot 0) and Client 2 & 3 states.
-    coop_p2p::PlayerState sampledHost{};
+    // Verify every peer observes all other peers with accurate coordinates.
+    coop_p2p::PlayerState sampledHost{}, sampled2{}, sampled3{};
     if (!c1.SampleRemotePeer(0, now, sampledHost)) return false;
-    if (!nearf(sampledHost.pos.x, 10.0f, 1.0f)) return false;
+    if (!c1.SampleRemotePeer(2, now, sampled2)) return false;
+    if (!c1.SampleRemotePeer(3, now, sampled3)) return false;
+    if (dist3(sampledHost.pos, stHost.pos) > 0.5f ||
+        dist3(sampled2.pos, st2.pos) > 0.5f ||
+        dist3(sampled3.pos, st3.pos) > 0.5f) return false;
 
     // Verify ShotEvent & WorldSync & Teleport propagation.
     host.BroadcastWorldState(now, {18, 45, 10, 1, 0x11223344u}, true);
     c1.SendShot({15.0f, 25.0f, 31.0f}, {50.0f, 60.0f, 31.0f}, 0x1B06D571u);
-    host.SendTeleport({100.0f, 200.0f, 30.0f}, 90.0f);
+    host.SendTeleport({100.0f, 200.0f, 30.0f}, 1.57f);
 
     for (int step = 0; step < 10; ++step) {
         now += 40;
@@ -169,6 +432,7 @@ bool test_four_player_loopback_session() {
     host.Stop();
     c1.Stop();
     c3.Stop();
+    std::printf("  [PASS] Scenario 9: 4-player simultaneous sync, events & 5th-player rejection\n");
     return true;
 }
 
@@ -237,11 +501,15 @@ bool test_dedicated_server_four_players() {
 
     coop_p2p::PlayerState stHost{}, st1{}, st2{}, st3{};
     stHost.pos = {50.0f, 60.0f, 70.0f};
+    stHost.heading = 2.5f;
     stHost.moveBlend = 2.5f;
-    stHost.charHash = 0x11112222u;
+    stHost.animState = coop_p2p::AnimState::Run;
+    stHost.charHash = 0xD058819Fu;
     stHost.outfitHash = 0x33334444u;
     st1.pos = {55.0f, 65.0f, 70.0f};
+    st1.heading = 0.5f;
     st1.moveBlend = 1.5f;
+    st1.animState = coop_p2p::AnimState::Walk;
     st2.pos = {60.0f, 70.0f, 70.0f};
     st3.pos = {65.0f, 75.0f, 70.0f};
 
@@ -282,7 +550,7 @@ bool test_dedicated_server_four_players() {
     // Host WorldSync, Shot, and Teleport must relay through p2p_server.exe.
     host.BroadcastWorldState(now, {20, 15, 30, 3, 0x55667788u}, true);
     c1.SendShot({55.0f, 65.0f, 71.0f}, {90.0f, 95.0f, 71.0f}, 0x1B06D571u);
-    host.SendTeleport({200.0f, 300.0f, 40.0f}, 180.0f);
+    host.SendTeleport({200.0f, 300.0f, 40.0f}, 3.14f);
 
     for (int step = 0; step < 12; ++step) {
         now += 40;
@@ -312,12 +580,20 @@ bool test_dedicated_server_four_players() {
 } // namespace
 
 int main() {
-    if (!test_wire_encoding()) {
-        std::fprintf(stderr, "FAIL: test_wire_encoding\n");
+    if (!test_wire_encoding_and_validation()) {
+        std::fprintf(stderr, "FAIL: test_wire_encoding_and_validation\n");
         return 1;
     }
-    if (!test_interpolator()) {
-        std::fprintf(stderr, "FAIL: test_interpolator\n");
+    if (!test_rotation_and_interpolator()) {
+        std::fprintf(stderr, "FAIL: test_rotation_and_interpolator\n");
+        return 1;
+    }
+    if (!test_two_player_positioning_and_animations()) {
+        std::fprintf(stderr, "FAIL: test_two_player_positioning_and_animations\n");
+        return 1;
+    }
+    if (!test_latency_and_packet_loss()) {
+        std::fprintf(stderr, "FAIL: test_latency_and_packet_loss\n");
         return 1;
     }
     if (!test_four_player_loopback_session()) {
