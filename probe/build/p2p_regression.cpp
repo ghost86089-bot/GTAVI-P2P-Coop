@@ -19,12 +19,15 @@ bool test_wire_encoding() {
     in.pos = {100.5f, -250.25f, 18.75f};
     in.vel = {12.0f, -4.5f, 0.25f};
     in.heading = 275.5f;
+    in.moveBlend = 2.25f;
     in.aimTarget = {140.0f, -200.0f, 19.5f};
     in.weaponHash = 0x1B06D571u;
     in.ammo = 64;
     in.health = 185;
     in.maxHealth = 200;
     in.modelHash = 0xDEADBEEFu;
+    in.charHash = 0x11223344u;
+    in.outfitHash = 0x55667788u;
     in.vehNetId = 999;
     in.vehModel = 0xCAFEBABEu;
     in.vehSeat = -1;
@@ -37,7 +40,9 @@ bool test_wire_encoding() {
     coop_p2p::PlayerState out{};
     if (!coop_p2p::DecodePlayerState(bytes.data(), bytes.size(), sid, out)) return false;
     if (sid != 0x12345678u || out.slot != 2 || out.sequence != 42 || out.flags != in.flags) return false;
-    if (!nearf(out.pos.x, in.pos.x) || !nearf(out.heading, in.heading) || out.vehSeat != -1 || out.vehModel != in.vehModel) return false;
+    if (!nearf(out.pos.x, in.pos.x) || !nearf(out.heading, in.heading) || !nearf(out.moveBlend, in.moveBlend) ||
+        out.charHash != in.charHash || out.outfitHash != in.outfitHash ||
+        out.vehSeat != -1 || out.vehModel != in.vehModel) return false;
 
     // Truncated packet must fail cleanly.
     if (coop_p2p::DecodePlayerState(bytes.data(), bytes.size() - 5, sid, out)) return false;
@@ -232,7 +237,11 @@ bool test_dedicated_server_four_players() {
 
     coop_p2p::PlayerState stHost{}, st1{}, st2{}, st3{};
     stHost.pos = {50.0f, 60.0f, 70.0f};
+    stHost.moveBlend = 2.5f;
+    stHost.charHash = 0x11112222u;
+    stHost.outfitHash = 0x33334444u;
     st1.pos = {55.0f, 65.0f, 70.0f};
+    st1.moveBlend = 1.5f;
     st2.pos = {60.0f, 70.0f, 70.0f};
     st3.pos = {65.0f, 75.0f, 70.0f};
 

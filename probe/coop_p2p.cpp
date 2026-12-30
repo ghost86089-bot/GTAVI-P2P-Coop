@@ -281,6 +281,7 @@ bool PeerInterpolator::Sample(std::uint64_t nowMs, PlayerState& out) const {
         out.pos = lerp_vec3(prev_.pos, curr_.pos, t);
         out.vel = lerp_vec3(prev_.vel, curr_.vel, t);
         out.heading = lerp_angle_deg(prev_.heading, curr_.heading, t);
+        out.moveBlend = lerp(prev_.moveBlend, curr_.moveBlend, t);
         out.aimTarget = lerp_vec3(prev_.aimTarget, curr_.aimTarget, t);
         if (curr_.flags & PlayerFlags::kInVehicle) {
             out.vehPos = lerp_vec3(prev_.vehPos, curr_.vehPos, t);
@@ -318,12 +319,15 @@ std::vector<std::uint8_t> EncodePlayerState(std::uint32_t sessionId, const Playe
     w.vec3(s.pos);
     w.vec3(s.vel);
     w.f32(s.heading);
+    w.f32(s.moveBlend);
     w.vec3(s.aimTarget);
     w.u32(s.weaponHash);
     w.i32(s.ammo);
     w.i16(s.health);
     w.i16(s.maxHealth);
     w.u32(s.modelHash);
+    w.u32(s.charHash);
+    w.u32(s.outfitHash);
     if (s.flags & PlayerFlags::kInVehicle) {
         w.u32(s.vehNetId);
         w.u32(s.vehModel);
@@ -342,8 +346,8 @@ bool DecodePlayerState(const std::uint8_t* data, std::size_t size, std::uint32_t
     PlayerState s{};
     if (!r.u8(s.slot) || s.slot >= kMaxPlayers) return false;
     if (!r.u32(s.sequence) || !r.u32(s.flags) || !r.vec3(s.pos) || !r.vec3(s.vel) ||
-        !r.f32(s.heading) || !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
-        !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash)) {
+        !r.f32(s.heading) || !r.f32(s.moveBlend) || !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
+        !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash) || !r.u32(s.charHash) || !r.u32(s.outfitHash)) {
         return false;
     }
     if (s.flags & PlayerFlags::kInVehicle) {
@@ -465,12 +469,13 @@ std::vector<std::string> GetLocalIpv4Addresses() {
         }
     }
     if (started) WSACleanup();
-    // Sort: primary LAN (192.168.x, 10.x) and VPN (26.x Radmin, 100.64-127.x Tailscale) before virtual switches (172.16-31.x).
+    // Sort: Radmin VPN (26.x) FIRST, then Tailscale/ZeroTier (100.x), then LAN (192.168.x, 10.x), then virtual switches (172.x).
     auto priority = [](const std::string& ip) -> int {
-        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) return 0;
-        if (ip.rfind("26.", 0) == 0 || ip.rfind("100.", 0) == 0) return 1;
-        if (ip.rfind("172.", 0) == 0) return 3;
-        return 2;
+        if (ip.rfind("26.", 0) == 0) return 0;
+        if (ip.rfind("100.", 0) == 0) return 1;
+        if (ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0) return 2;
+        if (ip.rfind("172.", 0) == 0) return 4;
+        return 3;
     };
     std::stable_sort(out.begin(), out.end(), [&](const std::string& a, const std::string& b) {
         return priority(a) < priority(b);

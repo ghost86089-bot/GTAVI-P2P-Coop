@@ -51,6 +51,7 @@ inline constexpr std::uint32_t kIsSprinting = 1u << 5;
 inline constexpr std::uint32_t kIsWalking  = 1u << 6;
 inline constexpr std::uint32_t kIsJumping  = 1u << 7;
 inline constexpr std::uint32_t kIsRagdoll  = 1u << 8;
+inline constexpr std::uint32_t kIsCrouching = 1u << 9;
 } // namespace PlayerFlags
 
 struct PlayerState {
@@ -60,12 +61,15 @@ struct PlayerState {
     Vec3f pos{};
     Vec3f vel{};
     float heading = 0.0f;
+    float moveBlend = 0.0f;
     Vec3f aimTarget{};
     std::uint32_t weaponHash = 0;
     std::int32_t ammo = 0;
     std::int16_t health = 200;
     std::int16_t maxHealth = 200;
     std::uint32_t modelHash = 0;
+    std::uint32_t charHash = 0;
+    std::uint32_t outfitHash = 0;
     // Vehicle info (valid when flags & kInVehicle)
     std::uint32_t vehNetId = 0;
     std::uint32_t vehModel = 0;

@@ -438,6 +438,9 @@ struct CloneSlot {
     std::uint8_t remotePeerSlot = 0;
     std::uint64_t lastRemoteTaskMs = 0;
     std::uint32_t lastRemoteWeapon = 0;
+    std::uint32_t lastRemoteOutfit = 0;
+    bool prevRemoteJumping = false;
+    std::uint64_t lastRemoteDuckMs = 0;
 };
 
 struct ProtagonistCombatState {
@@ -4331,6 +4334,13 @@ void run(void*) {
     const bool hasDisableFiring = has("DISABLE_PLAYER_FIRING");
     const bool hasControlNormal = has("GET_CONTROL_NORMAL");
     const bool hasEntitySpeed = has("GET_ENTITY_SPEED");
+    const bool hasGetMoveBlend = has("GET_PED_DESIRED_MOVE_BLEND_RATIO");
+    const bool hasIsJumping   = has("IS_PED_JUMPING");
+    const bool hasIsDucking   = has("IS_PED_DUCKING");
+    const bool hasTaskDuck    = has("TASK_DUCK");
+    const bool hasGetCharHash = has("VI_GET_PERSCHAR_CHARACTER_HASH");
+    const bool hasGetOutfit   = has("_GET_PERSCHAR_OUTFIT");
+    const bool hasSetOutfit   = has("_SET_PERSCHAR_OUTFIT");
     const bool hasGetEntityRot  = has("GET_ENTITY_ROTATION");
     const bool hasSetEntityRot  = has("SET_ENTITY_ROTATION");
     const bool hasSetEntityVel  = has("SET_ENTITY_VELOCITY");
@@ -6404,6 +6414,24 @@ void run(void*) {
             const float localSpeed = hasEntitySpeed ? A::GET_ENTITY_SPEED(player) : 0.0f;
             if (localSpeed > 4.2f) localState.flags |= coop_p2p::PlayerFlags::kIsSprinting;
             else if (localSpeed > 0.3f) localState.flags |= coop_p2p::PlayerFlags::kIsWalking;
+            if (hasGetMoveBlend) {
+                const float mb = A::GET_PED_DESIRED_MOVE_BLEND_RATIO(player);
+                if (dispatched() && std::isfinite(mb)) localState.moveBlend = std::clamp(mb, 0.0f, 3.0f);
+            } else {
+                localState.moveBlend = std::clamp(localSpeed / 2.2f, 0.0f, 3.0f);
+            }
+            if (hasIsJumping && A::IS_PED_JUMPING(player)) localState.flags |= coop_p2p::PlayerFlags::kIsJumping;
+            if (hasIsDucking && A::IS_PED_DUCKING(player)) localState.flags |= coop_p2p::PlayerFlags::kIsCrouching;
+            if (hasGetCharHash) {
+                const auto ch = static_cast<std::uint32_t>(A::VI_GET_PERSCHAR_CHARACTER_HASH(player));
+                if (dispatched()) {
+                    localState.charHash = ch;
+                    if (ch != 0 && hasGetOutfit) {
+                        const auto outf = A::_GET_PERSCHAR_OUTFIT(ch);
+                        if (dispatched()) localState.outfitHash = outf;
+                    }
+                }
+            }
             if (hasForward) {
                 const Vec3 fwd = A::GET_ENTITY_FORWARD_VECTOR(player);
                 if (finite(fwd)) {
@@ -7353,6 +7381,24 @@ void run(void*) {
                             c.lastRemoteWeapon = rs.weaponHash;
                             A::SET_CURRENT_PED_WEAPON(c.actor, rs.weaponHash, true, 0, false, false, 4);
                         }
+                        // Sync outfit (only when clone uses a different persistent character than local player)
+                        if (hasSetOutfit && rs.outfitHash != 0 && rs.outfitHash != c.lastRemoteOutfit && rs.charHash != 0) {
+                            std::uint32_t localCharHash = 0;
+                            if (hasGetCharHash) {
+                                const auto lch = static_cast<std::uint32_t>(A::VI_GET_PERSCHAR_CHARACTER_HASH(player));
+                                if (dispatched()) localCharHash = lch;
+                            }
+                            if (rs.charHash != localCharHash) {
+                                A::_SET_PERSCHAR_OUTFIT(rs.charHash, rs.outfitHash);
+                                c.lastRemoteOutfit = rs.outfitHash;
+                                char omsg[128];
+                                std::snprintf(omsg, sizeof(omsg), "multiplayer: synced %s outfit 0x%X (char 0x%X)",
+                                              coop_menu::slot_tag(c.slotId), rs.outfitHash, rs.charHash);
+                                api->log(omsg);
+                            } else {
+                                c.lastRemoteOutfit = rs.outfitHash;
+                            }
+                        }
 
                         const bool remoteInVeh = (rs.flags & coop_p2p::PlayerFlags::kInVehicle) != 0;
                         if (remoteInVeh && hasSetPedIntoVeh) {
@@ -7430,41 +7476,55 @@ void run(void*) {
                             const bool remoteAiming = (rs.flags & coop_p2p::PlayerFlags::kIsAiming) != 0;
                             const bool remoteSprinting = (rs.flags & coop_p2p::PlayerFlags::kIsSprinting) != 0;
                             const bool remoteWalking = (rs.flags & coop_p2p::PlayerFlags::kIsWalking) != 0;
+                            const bool remoteJumping = (rs.flags & coop_p2p::PlayerFlags::kIsJumping) != 0;
+                            const bool remoteCrouching = (rs.flags & coop_p2p::PlayerFlags::kIsCrouching) != 0;
+                            const float headingRad = wrap_rad(rs.heading * (kPi / 180.0f));
+                            const float syncPace = rs.moveBlend > 0.15f
+                                ? std::clamp(rs.moveBlend, 0.5f, 3.0f)
+                                : (remoteSprinting ? 3.0f : (remoteWalking ? 1.5f : 0.0f));
 
-                            if (dSq > 16.0f) {
-                                // Large drift or teleport: snap cleanly.
+                            if (dSq > 64.0f) {
+                                // Very large drift (>8m) or teleport: snap cleanly.
                                 teleport_ped_safe_exact(c.actor, targetPos, hasCoordsNoOff);
                                 if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
                             } else {
-                                // Smoothly blend position & velocity while driving locomotion/aim animations.
-                                if (dSq > 0.35f) {
-                                    const Vec3 blended{
-                                        cpos.x + (targetPos.x - cpos.x) * 0.35f,
-                                        cpos.y + (targetPos.y - cpos.y) * 0.35f,
-                                        cpos.z + (targetPos.z - cpos.z) * 0.35f
-                                    };
-                                    teleport_ped_safe_exact(c.actor, blended, hasCoordsNoOff);
+                                // Drive native GTA VI locomotion & animation tasks instead of teleporting each frame
+                                // (teleporting every frame cancels walk/jog/sprint/aim animations).
+                                if (remoteJumping && !c.prevRemoteJumping && hasJump) {
+                                    A::TASK_JUMP(c.actor, false);
+                                    c.lastRemoteTaskMs = tNow;
+                                } else if (remoteCrouching && hasTaskDuck && (tNow - c.lastRemoteDuckMs >= 600)) {
+                                    c.lastRemoteDuckMs = tNow;
+                                    A::TASK_DUCK(c.actor, 1000);
                                 }
-                                if (hasSetEntityVel && finite(targetVel)) {
-                                    A::SET_ENTITY_VELOCITY(c.actor, targetVel);
-                                }
-                                if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
-                                if (tNow - c.lastRemoteTaskMs >= 200) {
+                                c.prevRemoteJumping = remoteJumping;
+
+                                const Vec3 predictedDest{
+                                    targetPos.x + targetVel.x * 0.15f,
+                                    targetPos.y + targetVel.y * 0.15f,
+                                    targetPos.z
+                                };
+                                const bool moving = (syncPace > 0.2f) || (dSq > 0.65f);
+                                const float taskPace = moving ? std::max(syncPace, dSq > 4.0f ? 3.0f : 1.5f) : 0.0f;
+
+                                if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
+                                if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, headingRad);
+
+                                if (tNow - c.lastRemoteTaskMs >= 160) {
                                     c.lastRemoteTaskMs = tNow;
                                     if (remoteAiming && hasAimWalkTask) {
                                         const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
                                         if (finite(aimPt)) {
                                             A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(
-                                                c.actor, targetPos, aimPt,
-                                                (remoteSprinting || remoteWalking) ? 1.5f : 0.0f,
-                                                0.5f, 0, 1, 0, Ref{});
+                                                c.actor, predictedDest, aimPt,
+                                                taskPace, 0.5f, 0, 1, 0, Ref{});
                                         }
-                                    } else if ((remoteSprinting || remoteWalking) && hasStraightWalkTask) {
-                                        const float pace = remoteSprinting ? 3.0f : 1.5f;
+                                    } else if (moving && hasStraightWalkTask) {
                                         A::TASK_GO_STRAIGHT_TO_COORD(
-                                            c.actor, targetPos.x, targetPos.y, targetPos.z,
-                                            pace, 0, -1, 0, rs.heading, 0.5f, 0);
-                                    } else if (hasStand && dSq <= 0.35f) {
+                                            c.actor, predictedDest.x, predictedDest.y, predictedDest.z,
+                                            taskPace, 0, -1, 0, rs.heading, 0.5f, 0);
+                                    } else if (!moving && hasStand && dSq <= 0.65f) {
+                                        if (hasHeading) A::SET_ENTITY_HEADING(c.actor, rs.heading);
                                         A::TASK_STAND_STILL(c.actor, 500);
                                     }
                                 }
@@ -8146,8 +8206,7 @@ void run(void*) {
             if (ammoDisplay && players)
                 indicators.sample_ammo(equippedP1, protDeadNow, infiniteAmmo, ammoNatives,
                                        hasGetCurWpn, hasHeldWpn, hasGunCheck, tNow, &clones);
-            if (players && (ammoDisplay || coop_health::hud(healthBars)))
-                append_health_hud(reticles, indicators, coop_health::hud(healthBars));
+            // Side/top-right health & ammo HUD removed for clean Multiplayer UI.
             constexpr std::int32_t kSkelHeadHash = static_cast<std::int32_t>(0x34C53E77u); // skel_head in build 1794606036
             const auto append_head_badge = [&](Ref ped, bool inVehNow, shvi::ui::Color accent, const char* label,
                                                const coop_health::Gauge& gauge) {

@@ -179,280 +179,68 @@ public:
         const bool open = IsOpen();
         const auto path = menu_ ? menu_->Path() : std::vector<int>{};
         view_ = view;
-        menu_ = std::make_unique<shvi::ui::Menu>("4 PLAYERS CO-OP");
+        menu_ = std::make_unique<shvi::ui::Menu>("MULTIPLAYER");
         auto& root = menu_->Root();
-        auto& protagonist = menu_->AddPage(kPlayerTags[0]);
-        if (view.protagonistDevices.empty()) {
-            protagonist.Section("Device assignment requires the co-op input bridge");
-        } else {
-            auto& devices = menu_->AddPage("Device");
-            protagonist.Submenu("Device", devices).Tag(view.protagonist, kStatus);
-            if (view.protagonist.find("disconnected") != std::string::npos) {
-                protagonist.Section("Reconnect the controller or choose another device");
-            }
-            for (const auto& device : view.protagonistDevices) {
-                if (device.available) Button(devices, device.name, {Operation::AssignProtagonist, 0, device.id});
-                else devices.Section(device.name);
-            }
-        }
-        root.Submenu(kPlayerTags[0], protagonist).Tag(view.protagonist, kStatus);
 
-        for (std::size_t index = 0; index < view.clones.size(); ++index) {
-            const auto& slot = view.clones[index];
-            const std::string name = slot_tag(index);
-            auto& page = menu_->AddPage(name);
-            const char* state = slot.isRemotePeer ? "Remote P2P" :
-                slot.retiringAppearance ? (slot.removalFailed ? "Cleanup failed" : "Cleaning up...") :
-                slot.removalFailed ? "Removal failed" :
-                slot.state == SlotState::Removing ? "Removing..." :
-                slot.state == SlotState::Active ? "Active" :
-                slot.state == SlotState::Dead ? "Dead" :
-                slot.state == SlotState::Creating ? "Creating..." :
-                slot.state == SlotState::Waiting ? "Waiting for task" :
-                slot.state == SlotState::Untracked ? "Restart required" :
-                slot.state == SlotState::Failed ? "Creation failed" : "Not created";
-            const shvi::ui::Color stateColor =
-                slot.isRemotePeer ? kTagOn :
-                slot.state == SlotState::Creating || slot.state == SlotState::Waiting ||
-                (slot.state == SlotState::Removing && !slot.removalFailed) ? kTagCreating :
-                slot.state == SlotState::Failed || slot.state == SlotState::Untracked || slot.removalFailed ? kTagFailed :
-                slot.state == SlotState::Active ? kTagActive :
-                slot.state == SlotState::Dead ? kTagDowned : kTagMuted;
-            root.Submenu(name, page).Tag(state, stateColor);
-            if (slot.isRemotePeer) {
-                page.Section(slot.remotePeerLabel.empty() ? "Controlled by remote peer" : slot.remotePeerLabel);
-                page.Section("Managed automatically by Peer-to-Peer Co-op");
-                continue;
-            }
-            if (slot.removalFailed) {
-                Button(page, slot.retiringAppearance ? "Retry previous actor cleanup" : "Retry removal",
-                       {Operation::RetryCleanup, index});
-                continue;
-            }
-            switch (slot.state) {
-                case SlotState::Empty:
-                    Button(page, "Create " + name, {Operation::Create, index});
-                    break;
-                case SlotState::Failed:
-                    Button(page, "Retry creation", {Operation::Create, index});
-                    page.Section("The game did not create this player");
-                    break;
-                case SlotState::Dead:
-                    Button(page, "Revive " + name, {Operation::Revive, index})
-                        .Hint("Revive this player next to P1");
-                    Button(page, "Remove body", {Operation::Remove, index});
-                    continue;
-                case SlotState::Active: {
-                    Button(page, "Remove " + name, {Operation::Remove, index});
-                    auto& weaponPage = menu_->AddPage("Weapon");
-                    page.Submenu("Weapon", weaponPage).Tag(slot.weapon, kStatus);
-                    Button(weaponPage, "Copy P1 weapons", {Operation::CopyWeaponsToClone, index})
-                        .Hint("Copy P1's current weapons to this player");
-                    Button(weaponPage, "Cycle weapon", {Operation::CycleCloneWeapon, index})
-                        .Hint("Switch to next weapon (in-game: Tab, LB, or L1)");
-                    for (const auto& w : slot.weapons) {
-                        Button(weaponPage, w.name, {Operation::SetCloneWeapon, index, -1, w.hash});
-                    }
-                    auto& skinPage = menu_->AddPage("Story Characters [Beta]");
-                    page.Submenu("Story Characters", skinPage)
-                        .Tag(slot.character, kStatus)
-                        .Hint("Available characters depend on your current story progress (Beta)");
-                    skinPage.Section("Available characters depend on your story progress");
-                    skinPage.Section("Some characters may lack textures in early chapters");
-                    for (const auto& ch : slot.characters) {
-                        Button(skinPage, ch.name, {Operation::SetCloneCharacter, index, -1, ch.hash})
-                            .Hint("Swap this player to a story character loaded at this story point");
-                    }
-                    auto& appearance = menu_->AddPage("Appearance (NPC) [Beta]");
-                    page.Submenu("Change appearance (NPC)", appearance)
-                        .Tag("Beta", kTagDowned)
-                        .Hint("Experimental: NPC skins can cause vehicle/AI issues. Default Jason recommended.");
-                    appearance.Section("WARNING: Experimental - may cause vehicle & AI bugs");
-                    appearance.Section("Recommended: keep default Jason model for stability");
-                    Button(appearance, "Pick nearby NPC (highlighted)", {Operation::BorrowNearby, index})
-                        .Hint("Highlights NPCs on screen: Left/Right cycles, Enter/A confirms");
-                    Button(appearance, "Take nearest NPC now", {Operation::BorrowQuickNearest, index})
-                        .Hint("Immediately swap this player to the closest eligible NPC");
-                    if (view.aimAvailable) {
-                        Button(appearance, "Aim at NPC", {Operation::BorrowAimed, index})
-                            .Hint("Aim with P1 and confirm with Enter or A");
-                    }
-                    break;
-                }
-                case SlotState::Waiting:
-                    page.Section("Still checking the original request");
-                    break;
-                case SlotState::Untracked:
-                    page.Section("Restart the game before retrying");
-                    break;
-                case SlotState::Creating:
-                    page.Section("Creating...");
-                    break;
-                case SlotState::Removing:
-                    page.Section(slot.retiringAppearance ? "Cleaning up previous actor..." : "Removing...");
-                    continue;
-            }
-            auto& devices = menu_->AddPage("Device");
-            page.Submenu("Device", devices).Tag(slot.assignment, kStatus);
-            for (const auto& device : slot.devices) {
-                if (device.available) Button(devices, device.name, {Operation::Assign, index, device.id});
-                else devices.Section(device.name);
-            }
-        }
-
-        if (view.hasClones) Button(root, "Reunite team", {Operation::Reunite});
-        else root.Section("Reunite team requires another player");
-
-        auto& p2p = menu_->AddPage("Peer-to-Peer (P2P)");
-        root.Submenu("Peer-to-Peer (P2P)", p2p)
+        auto& mp = menu_->AddPage("Multiplayer");
+        root.Submenu("Multiplayer", mp)
             .Tag(view.p2pStatus, view.p2pConnected ? kTagOn : (view.p2pActive ? kTagCreating : kTagMuted))
-            .Hint("Host or join a 2-4 player UDP peer-to-peer session");
-        p2p.Section("Player: " + view.p2pPlayerName + " | Target: " + view.p2pEndpoint);
+            .Hint("Host or join a 2-4 player Radmin VPN session");
+        mp.Section("Player: " + view.p2pPlayerName + " | Target: " + view.p2pEndpoint);
         if (!view.p2pLastError.empty()) {
-            p2p.Section("Last error: " + view.p2pLastError);
+            mp.Section("Last error: " + view.p2pLastError);
         }
         if (!view.p2pTraffic.empty()) {
-            p2p.Section(view.p2pTraffic);
+            mp.Section(view.p2pTraffic);
         }
         if (!view.p2pActive) {
-            Button(p2p, "Host P2P Session", {Operation::P2PHost})
-                .Hint("Start hosting (2-4 players) and generate a shareable Host Invite");
-            Button(p2p, "Join from Clipboard Invite", {Operation::P2PJoinClipboard})
-                .Hint("Copy your friend's GTAVI-P2P:// invite (or IP:Port) and click here to join");
-            Button(p2p, "Join P2P Session", {Operation::P2PJoin})
+            Button(mp, "Host Session (Radmin VPN)", {Operation::P2PHost})
+                .Hint("Start server on UDP 7777 and copy your Radmin VPN invite");
+            Button(mp, "Join from Clipboard Invite", {Operation::P2PJoinClipboard})
+                .Hint("Copy your friend's invite (or Radmin IP:Port) and click here to join");
+            Button(mp, "Join Session", {Operation::P2PJoin})
                 .Tag(view.p2pEndpoint, kStatus)
                 .Hint("Connect to saved p2p_host:p2p_port");
-            Button(p2p, view.p2pLanScanning ? "Stop LAN Scan" : "Scan for LAN Hosts", {Operation::P2PScanLan})
+            Button(mp, view.p2pLanScanning ? "Stop Host Scan" : "Scan for Hosts", {Operation::P2PScanLan})
                 .Tag(view.p2pLanScanning ? "Scanning..." : "", view.p2pLanScanning ? kTagCreating : kTagMuted)
-                .Hint("Auto-discover active P2P hosts on your local network");
+                .Hint("Discover active Multiplayer hosts on Radmin VPN / LAN");
             for (std::size_t idx = 0; idx < view.p2pDiscovered.size(); ++idx) {
-                Button(p2p, "Join " + view.p2pDiscovered[idx].label, {Operation::P2PJoinDiscovered, idx})
+                Button(mp, "Join " + view.p2pDiscovered[idx].label, {Operation::P2PJoinDiscovered, idx})
                     .Tag(view.p2pDiscovered[idx].tag, kTagOn)
-                    .Hint("One-click join this discovered LAN P2P session");
+                    .Hint("One-click join this discovered host");
             }
         } else {
             if (view.p2pIsHost) {
                 if (!view.p2pInviteCode.empty()) {
-                    p2p.Section("Host Invite: " + view.p2pInviteCode);
+                    mp.Section("Invite: " + view.p2pInviteCode);
                 }
-                Button(p2p, "Copy Host Invite", {Operation::P2PCopyInvite})
+                Button(mp, "Copy Invite", {Operation::P2PCopyInvite})
                     .Tag("Ctrl+V", kTagOn)
-                    .Hint("Copy your invite link to clipboard and paste it to your friends");
+                    .Hint("Copy your Radmin VPN invite to clipboard");
                 if (view.p2pHasMultipleIps) {
-                    Button(p2p, "Switch Invite Network IP", {Operation::P2PCycleInviteIp})
-                        .Hint("Cycle between LAN / Tailscale / ZeroTier IP addresses");
+                    Button(mp, "Switch Network IP", {Operation::P2PCycleInviteIp})
+                        .Hint("Cycle between Radmin VPN and other network IPs");
                 }
-                Button(p2p, "Summon all peers to me", {Operation::Reunite})
-                    .Hint("Teleport all connected remote players to your location");
+                Button(mp, "Summon all players to me", {Operation::Reunite})
+                    .Hint("Teleport all connected players to your location");
             } else if (view.p2pConnected) {
-                Button(p2p, "Teleport to Host", {Operation::P2PTeleportToHost})
+                Button(mp, "Teleport to Host", {Operation::P2PTeleportToHost})
                     .Hint("Warp your character to the host's current position");
             }
-            Button(p2p, view.p2pIsHost ? "Stop P2P Host" : "Disconnect from Host", {Operation::P2PDisconnect})
-                .Hint("End the current peer-to-peer session");
+            Button(mp, view.p2pIsHost ? "Stop Host" : "Disconnect", {Operation::P2PDisconnect})
+                .Hint("End the current multiplayer session");
         }
-        Button(p2p, "Sync Time & Weather", {Operation::P2PToggleWorldSync})
+        Button(mp, "Sync Time & Weather", {Operation::P2PToggleWorldSync})
             .Tag(view.p2pSyncWorld ? "On" : "Off", view.p2pSyncWorld ? kTagOn : kTagMuted)
             .Hint("Synchronize GTA VI clock and weather from the host");
         if (!view.p2pPeers.empty()) {
-            p2p.Section("Session Roster:");
+            mp.Section("Session Roster:");
             for (const auto& peer : view.p2pPeers) {
-                p2p.Section(peer.label);
+                mp.Section(peer.label);
             }
-        } else {
-            p2p.Section("Edit runtime/shvi/coop.ini or run Configure-P2P.ps1 to set IP/Port");
         }
 
-        if (view.cameraAvailable) {
-            Button(root, "Dynamic camera", {Operation::Camera})
-                .Tag(view.cameraSelected ? "On" : "Off", view.cameraSelected ? kTagOn : kTagMuted)
-                .Hint("F6 / Ctrl+6 or LB/L1 + R3 toggles the dynamic camera");
-        } else {
-            root.Section("Dynamic camera unavailable");
-        }
-
-        Button(root, "Health Bars", {Operation::CycleHealthBars})
-            .Tag(coop_health::labels[static_cast<unsigned>(view.healthBars)],
-                 view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
-            .Hint("Cycle OFF / HUD / Overhead / Both");
-
-        Button(root, "Ammo Display", {Operation::ToggleAmmoDisplay})
-            .Tag(view.ammoDisplay ? "ON" : "OFF", view.ammoDisplay ? kTagOn : kTagMuted)
-            .Hint("Show ammunition on the side HUD");
-
-        Button(root, "Phone (Dynamic Cam)", {Operation::CyclePhoneCamera})
-            .Tag(coop_phone::labels[static_cast<unsigned>(view.phoneCameraMode)],
-                 view.phoneCameraMode == coop_phone::Mode::Off ? kTagMuted : kTagOn)
-            .Hint("Cycle 2D Overlay / Pause Camera / Off");
-
-        auto& weapons = menu_->AddPage("Weapons & pickups");
-        root.Submenu("Weapons & pickups", weapons)
-            .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Individual") : "Off",
-                 view.clonePickupsEnabled ? kTagOn : kTagMuted);
-        if (view.hasClones) {
-            Button(weapons, "Copy P1 weapons to team", {Operation::CopyWeaponsToAll})
-                .Hint("Copy P1's weapons to every active player");
-        } else {
-            weapons.Section("Create a player to copy weapons");
-        }
-        Button(weapons, "P2-P4 ground pickups", {Operation::ToggleClonePickups})
-            .Tag(view.clonePickupsEnabled ? "On" : "Off", view.clonePickupsEnabled ? kTagOn : kTagMuted)
-            .Hint("Allow P2-P4 to pick up items and weapons from the ground");
-        Button(weapons, "Share P2-P4 pickups", {Operation::ToggleSharePickups})
-            .Tag(view.sharePickupsEnabled ? "Team" : "Individual", view.sharePickupsEnabled ? kTagOn : kTagMuted)
-            .Hint("Pass items picked up by another player to P1 and other players");
-        weapons.Section("P1 auto-aim is active with Dynamic camera");
-        weapons.Section("P2-P4 always use auto-aim (Tab / LB / L1 cycles weapons)");
-
-        Button(root, "Friendly Fire", {Operation::ToggleFriendlyFire})
-            .Tag(view.friendlyFireEnabled ? "ON" : "OFF", view.friendlyFireEnabled ? kTagOn : kTagMuted)
-            .Hint("Allow damage between co-op players");
-
-        Button(root, "Infinite Ammo", {Operation::ToggleInfiniteAmmo})
-            .Tag(view.infiniteAmmo ? "ON" : "OFF", view.infiniteAmmo ? kTagOn : kTagMuted)
-            .Hint("Unlimited reserve for P2-P4 with normal reloads");
-
-        Button(root, "P2-P4 Revive", {Operation::ToggleCloneRevive})
-            .Tag(view.autoReviveClones ? "Auto" : "Manual", view.autoReviveClones ? kTagOn : kTagMuted)
-            .Hint("Auto revives fallen players after 5 seconds");
-
-        auto& appearance = menu_->AddPage("Appearance borrowing [Beta]");
-        root.Submenu("Appearance borrowing", appearance)
-            .Tag(view.borrowingEnabled ? "Beta" : "Off", view.borrowingEnabled ? kTagDowned : kTagMuted)
-            .Hint("Experimental: NPC skins may cause vehicle/AI bugs. Default Jason recommended.");
-        appearance.Section("WARNING: Experimental - NPC skins may cause vehicle/AI bugs");
-        appearance.Section("Recommended: keep default Jason models for best stability");
-        Button(appearance, view.borrowingEnabled ? "Disable borrowing" : "Enable borrowing",
-            {Operation::ToggleAppearance});
-        appearance.Section("To test: open P2, P3 or P4 -> Change appearance (NPC)");
-        appearance.Section("Enter / A confirms. Backspace / B cancels.");
-
-        auto& testing = menu_->AddPage("Testing");
-        testingRootIndex_ = static_cast<int>(root.Items().size());
-        root.Submenu("Testing", testing).Tag(view.testingAvailable ? view.testingTarget : "", kStatus);
-        testing.Section("Live control: move characters while this page stays open (D-Pad navigates)");
-        if (view.testingAvailable) {
-            Button(testing, "Control " + std::string(kPlayerTags[0]), {Operation::SetTestingTarget, 0})
-                .Tag(view.testingTargetIndex == 0 ? "Active" : "", view.testingTargetIndex == 0 ? kTagActive : kTagMuted);
-            for (std::size_t idx = 0; idx < view.clones.size(); ++idx) {
-                if (view.clones[idx].state != SlotState::Active) continue;
-                Button(testing, "Control " + std::string(slot_tag(idx)), {Operation::SetTestingTarget, idx + 1})
-                    .Tag(view.testingTargetIndex == idx + 1 ? "Active" : "", view.testingTargetIndex == idx + 1 ? kTagActive : kTagMuted);
-            }
-            Button(testing, "Cycle next character", {Operation::Transfer})
-                .Tag(view.testingTarget, kStatus)
-                .Hint("Stays in menu so you can pick the character you want");
-        } else if (view.testingEnabled) {
-            testing.Section(view.hasClones ? "Assign a device to P1 first" : "Create a player first");
-        } else {
-            testing.Section("Requires the co-op input host");
-        }
-
-        const auto& shortcut = coop_shortcuts::preset(view.menuShortcut);
-        Button(root, "Menu shortcut", {Operation::CycleMenuShortcut})
-            .Tag(shortcut.label, kStatus)
-            .Hint(std::string("Cycle shortcut. Current: ") + shortcut.label + " | F8 always works.");
-
+        testingRootIndex_ = -1;
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -494,7 +282,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
-        if (isRoot) { style.maxVisible = 17; style.itemHeight *= 12.f / 17.f; }
+        if (isRoot) { style.maxVisible = 12; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -502,11 +290,9 @@ public:
         const float right = style.x + style.width - style.padX;
         const float headBottom = style.y + style.headerHeight;
         const float listTop = headBottom + style.subHeight;
-        // Share the original root list height between rows and decorative captions.
+        // No decorative group headers needed for the clean Multiplayer root menu.
         struct Group { int first; const char* caption; };
-        constexpr Group groups[] = {
-            {0, "P L A Y E R S"}, {6, "D I S P L A Y"}, {10, "G A M E P L A Y"}, {14, "A D V A N C E D"}
-        };
+        constexpr Group groups[] = {{-1, ""}};
         constexpr float groupHeight = 0.018f;
         constexpr float groupScale = 0.22f;
         constexpr Color groupText{muted.r, muted.g, muted.b, 195};
@@ -585,7 +371,6 @@ public:
             }
         }
         text(menu_->Root().Title(), left + 0.026f, headerMid, style.titleScale, font::Bold, white);
-        text("@vyksav", right, headerMid, 0.30f, font::Regular, muted, Align::Right);
         rect(left, headBottom, right - left, borderY, divider);
 
         const float subMid = (headBottom + listTop) * 0.5f;

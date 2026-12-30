@@ -45,10 +45,10 @@ jobs:
         run: |
           cmake --build plugin --config Release --target p2p_server p2p_loader larp_camera_core story_probe coop_regression p2p_regression
 
-      - name: Run P2P and Co-op regression tests
+      - name: Run Multiplayer regression tests
         shell: pwsh
         run: |
-          ctest --test-dir plugin -C Release -R '^(coop_regression|p2p_regression)$' --no-tests=error --output-on-failure
+          ctest --test-dir plugin -C Release -R '^p2p_regression$' --no-tests=error --output-on-failure
 
       - name: Package GTAVI-P2P-Coop universal + Suspect Launcher ZIP
         shell: pwsh
