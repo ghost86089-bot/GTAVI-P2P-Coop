@@ -182,6 +182,7 @@ struct PeerSlot {
     std::uint16_t pingMs = 0;
     std::uint64_t lastSeenMs = 0;
     std::uint32_t lastEventSeq = 0;
+    std::uint32_t lastAnimSeq = 0;
 };
 
 class RelayServer {
@@ -435,6 +436,17 @@ private:
             case coop_p2p::PacketType::WorldSync:
                 if (senderSlot == 0) Relay(data, len, 0);
                 break;
+            case coop_p2p::PacketType::AnimEvent: {
+                coop_p2p::AnimTransitionEvent ev{};
+                std::uint32_t sid = 0;
+                if (coop_p2p::DecodeAnimTransitionEvent(data, len, sid, ev) && ev.slot == senderSlot) {
+                    if (ev.eventSeq > peers_[senderSlot].lastAnimSeq) {
+                        peers_[senderSlot].lastAnimSeq = ev.eventSeq;
+                        Relay(data, len, senderSlot);
+                    }
+                }
+                break;
+            }
             case coop_p2p::PacketType::ShotEvent: {
                 coop_p2p::ShotEvent ev{};
                 std::uint32_t sid = 0;

@@ -368,6 +368,27 @@ bool PeerInterpolator::Sample(std::uint64_t nowMs, PlayerState& out) const {
     return true;
 }
 
+const char* AnimStateName(AnimState state) {
+    switch (state) {
+        case AnimState::Idle:      return "Idle";
+        case AnimState::Walk:      return "Walk";
+        case AnimState::Run:       return "Run";
+        case AnimState::Sprint:    return "Sprint";
+        case AnimState::Jump:      return "Jump";
+        case AnimState::Fall:      return "Fall";
+        case AnimState::Land:      return "Land";
+        case AnimState::Crouch:    return "Crouch";
+        case AnimState::Aim:       return "Aim";
+        case AnimState::Combat:    return "Combat";
+        case AnimState::Ragdoll:   return "Ragdoll";
+        case AnimState::Dead:      return "Dead";
+        case AnimState::InVehicle: return "InVehicle";
+        case AnimState::Interact:  return "Interact";
+        case AnimState::Climb:     return "Climb";
+    }
+    return "Unknown";
+}
+
 // -----------------------------------------------------------------------------
 // Wire Encoding / Decoding
 // -----------------------------------------------------------------------------
@@ -385,6 +406,8 @@ std::vector<std::uint8_t> EncodePlayerState(std::uint32_t sessionId, const Playe
     w.vec3(s.vel);
     w.f32(NormalizeHeadingRad(s.heading));
     w.f32(s.moveBlend);
+    w.f32(std::clamp(s.playbackRate, 0.25f, 3.0f));
+    w.u32(s.interactionHash);
     w.vec3(s.aimTarget);
     w.u32(s.weaponHash);
     w.i32(s.ammo);
@@ -413,15 +436,17 @@ bool DecodePlayerState(const std::uint8_t* data, std::size_t size, std::uint32_t
     if (!r.u8(s.slot) || s.slot >= kMaxPlayers) return false;
     if (!r.u32(s.sequence) || !r.u64(s.timestampMs) || !r.u32(s.flags) || !r.u8(rawAnim) ||
         !r.vec3(s.pos) || !r.vec3(s.vel) ||
-        !r.f32(s.heading) || !r.f32(s.moveBlend) || !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
+        !r.f32(s.heading) || !r.f32(s.moveBlend) || !r.f32(s.playbackRate) || !r.u32(s.interactionHash) ||
+        !r.vec3(s.aimTarget) || !r.u32(s.weaponHash) || !r.i32(s.ammo) ||
         !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash) || !r.u32(s.charHash) || !r.u32(s.outfitHash)) {
         return false;
     }
-    if (rawAnim > static_cast<std::uint8_t>(AnimState::InVehicle)) return false;
+    if (rawAnim > static_cast<std::uint8_t>(AnimState::Climb)) return false;
     if (!valid_vec3_bounds(s.pos, kMaxValidCoord) || !valid_vec3_bounds(s.vel, kMaxValidVel)) return false;
     s.animState = static_cast<AnimState>(rawAnim);
     s.heading = NormalizeHeadingRad(s.heading);
     s.moveBlend = std::clamp(s.moveBlend, 0.0f, 3.0f);
+    s.playbackRate = std::clamp(s.playbackRate, 0.25f, 3.0f);
     if (s.flags & PlayerFlags::kInVehicle) {
         if (!r.u32(s.vehNetId) || !r.u32(s.vehModel) || !r.i8(s.vehSeat) ||
             !r.vec3(s.vehPos) || !r.vec3(s.vehRot) || !r.vec3(s.vehVel)) {
@@ -500,6 +525,53 @@ bool DecodeTeleportEvent(const std::uint8_t* data, std::size_t size, std::uint32
         !r.u32(ev.eventSeq) || !r.vec3(ev.targetPos) || !r.f32(ev.heading)) {
         return false;
     }
+    out = ev;
+    return true;
+}
+
+std::vector<std::uint8_t> EncodeAnimTransitionEvent(std::uint32_t sessionId, const AnimTransitionEvent& ev) {
+    Writer w;
+    w.buf.reserve(72);
+    w.header(PacketType::AnimEvent, sessionId);
+    w.u8(ev.slot);
+    w.u32(ev.eventSeq);
+    w.u64(ev.timestampMs);
+    w.u8(static_cast<std::uint8_t>(ev.fromState));
+    w.u8(static_cast<std::uint8_t>(ev.toState));
+    w.u32(ev.animFlags);
+    w.u32(ev.interactionHash);
+    w.u32(ev.weaponHash);
+    w.f32(NormalizeHeadingRad(ev.heading));
+    w.f32(std::clamp(ev.moveBlend, 0.0f, 3.0f));
+    w.f32(std::clamp(ev.playbackRate, 0.25f, 3.0f));
+    w.vec3(ev.pos);
+    return w.buf;
+}
+
+bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, AnimTransitionEvent& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::AnimEvent) return false;
+    AnimTransitionEvent ev{};
+    std::uint8_t rawFrom = 0, rawTo = 0;
+    if (!r.u8(ev.slot) || ev.slot >= kMaxPlayers ||
+        !r.u32(ev.eventSeq) || !r.u64(ev.timestampMs) ||
+        !r.u8(rawFrom) || !r.u8(rawTo) ||
+        !r.u32(ev.animFlags) || !r.u32(ev.interactionHash) || !r.u32(ev.weaponHash) ||
+        !r.f32(ev.heading) || !r.f32(ev.moveBlend) || !r.f32(ev.playbackRate) ||
+        !r.vec3(ev.pos)) {
+        return false;
+    }
+    if (rawFrom > static_cast<std::uint8_t>(AnimState::Climb) ||
+        rawTo > static_cast<std::uint8_t>(AnimState::Climb)) {
+        return false;
+    }
+    if (!valid_vec3_bounds(ev.pos, kMaxValidCoord)) return false;
+    ev.fromState = static_cast<AnimState>(rawFrom);
+    ev.toState = static_cast<AnimState>(rawTo);
+    ev.heading = NormalizeHeadingRad(ev.heading);
+    ev.moveBlend = std::clamp(ev.moveBlend, 0.0f, 3.0f);
+    ev.playbackRate = std::clamp(ev.playbackRate, 0.25f, 3.0f);
     out = ev;
     return true;
 }
@@ -812,6 +884,7 @@ void Session::ResetState() {
     sessionId_ = 0;
     txStateSeq_ = 0;
     txEventSeq_ = 0;
+    txAnimSeq_ = 0;
     lastStateSendMs_ = 0;
     lastHeartbeatMs_ = 0;
     lastWorldSendMs_ = 0;
@@ -825,11 +898,16 @@ void Session::ResetState() {
         peers_[i].slot = static_cast<std::uint8_t>(i);
         interps_[i].Reset();
         lastEventSeq_[i] = 0;
+        lastAnimEventSeq_[i] = 0;
+        animDiag_[i] = {};
+        animDiag_[i].slot = static_cast<std::uint8_t>(i);
     }
+    animResends_.clear();
     pendingShots_.clear();
     pendingTeleport_.reset();
     pendingDamage_.clear();
     pendingWorld_.reset();
+    pendingAnimEvents_.clear();
 }
 
 void Session::Log(const std::string& msg) const {
@@ -1141,10 +1219,33 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
                 PlayerState ps{};
                 std::uint32_t sid = 0;
                 if (!DecodePlayerState(data, len, sid, ps) || ps.slot != senderSlot) return;
+                if (peers_[senderSlot].hasState && ps.sequence <= peers_[senderSlot].latestState.sequence) {
+                    ++animDiag_[senderSlot].outOfOrderDrops;
+                    return;
+                }
                 peers_[senderSlot].hasState = true;
                 peers_[senderSlot].latestState = ps;
+                animDiag_[senderSlot].lastReceivedState = ps.animState;
+                animDiag_[senderSlot].lastReceivedStateSeq = ps.sequence;
+                animDiag_[senderSlot].latencyMs = peers_[senderSlot].pingMs;
                 interps_[senderSlot].PushSnapshot(ps, nowMs);
                 RelayToOthers(data, len, senderSlot);
+                break;
+            }
+            case PacketType::AnimEvent: {
+                AnimTransitionEvent ev{};
+                std::uint32_t sid = 0;
+                if (!DecodeAnimTransitionEvent(data, len, sid, ev) || ev.slot != senderSlot) return;
+                if (ev.eventSeq > lastAnimEventSeq_[senderSlot]) {
+                    lastAnimEventSeq_[senderSlot] = ev.eventSeq;
+                    animDiag_[senderSlot].lastReceivedAnimSeq = ev.eventSeq;
+                    animDiag_[senderSlot].lastAnimTimestampMs = ev.timestampMs;
+                    animDiag_[senderSlot].lastReceivedState = ev.toState;
+                    ++animDiag_[senderSlot].transitionCount;
+                    animDiag_[senderSlot].latencyMs = peers_[senderSlot].pingMs;
+                    pendingAnimEvents_.push_back(ev);
+                    RelayToOthers(data, len, senderSlot);
+                }
                 break;
             }
             case PacketType::ShotEvent: {
@@ -1271,11 +1372,33 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
             PlayerState ps{};
             std::uint32_t sid = 0;
             if (!DecodePlayerState(data, len, sid, ps) || ps.slot == localSlot_) return;
+            if (peers_[ps.slot].hasState && ps.sequence <= peers_[ps.slot].latestState.sequence) {
+                ++animDiag_[ps.slot].outOfOrderDrops;
+                return;
+            }
             peers_[ps.slot].connected = true;
             peers_[ps.slot].lastSeenMs = nowMs;
             peers_[ps.slot].hasState = true;
             peers_[ps.slot].latestState = ps;
+            animDiag_[ps.slot].lastReceivedState = ps.animState;
+            animDiag_[ps.slot].lastReceivedStateSeq = ps.sequence;
+            animDiag_[ps.slot].latencyMs = peers_[ps.slot].pingMs;
             interps_[ps.slot].PushSnapshot(ps, nowMs);
+            break;
+        }
+        case PacketType::AnimEvent: {
+            AnimTransitionEvent ev{};
+            std::uint32_t sid = 0;
+            if (!DecodeAnimTransitionEvent(data, len, sid, ev) || ev.slot == localSlot_) return;
+            if (ev.eventSeq > lastAnimEventSeq_[ev.slot]) {
+                lastAnimEventSeq_[ev.slot] = ev.eventSeq;
+                animDiag_[ev.slot].lastReceivedAnimSeq = ev.eventSeq;
+                animDiag_[ev.slot].lastAnimTimestampMs = ev.timestampMs;
+                animDiag_[ev.slot].lastReceivedState = ev.toState;
+                ++animDiag_[ev.slot].transitionCount;
+                animDiag_[ev.slot].latencyMs = peers_[ev.slot].pingMs;
+                pendingAnimEvents_.push_back(ev);
+            }
             break;
         }
         case PacketType::WorldSync: {
@@ -1411,6 +1534,24 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
         }
     }
 
+    // 3b. Process redundant reliable retransmits for recent AnimTransitionEvents.
+    for (auto it = animResends_.begin(); it != animResends_.end();) {
+        if (nowMs >= it->nextSendMs) {
+            if (state_ == ConnectionState::Hosting) {
+                RelayToOthers(it->packet.data(), it->packet.size(), -1);
+            } else {
+                SendToHost(it->packet.data(), it->packet.size());
+            }
+            --it->remaining;
+            if (it->remaining <= 0) {
+                it = animResends_.erase(it);
+                continue;
+            }
+            it->nextSendMs = nowMs + 35;
+        }
+        ++it;
+    }
+
     // 4. Broadcast local player state at tickHz (clamped 10..60 Hz).
     const int hz = std::clamp(tickHz, 10, 60);
     const std::uint64_t intervalMs = static_cast<std::uint64_t>(1000 / hz);
@@ -1487,6 +1628,32 @@ void Session::SendDamage(std::uint8_t victimSlot, std::int16_t amount, std::uint
 bool Session::SampleRemotePeer(std::uint8_t peerSlot, std::uint64_t nowMs, PlayerState& out) const {
     if (peerSlot >= kMaxPlayers || peerSlot == localSlot_ || !peers_[peerSlot].connected) return false;
     return interps_[peerSlot].Sample(nowMs, out);
+}
+
+void Session::SendAnimTransition(std::uint64_t nowMs, const AnimTransitionEvent& inputEv) {
+    if (!IsConnected()) return;
+    AnimTransitionEvent ev = inputEv;
+    ev.slot = localSlot_;
+    ev.eventSeq = ++txAnimSeq_;
+    ev.timestampMs = nowMs;
+    ev.heading = NormalizeHeadingRad(ev.heading);
+
+    const auto pkt = EncodeAnimTransitionEvent(sessionId_, ev);
+    if (state_ == ConnectionState::Hosting) {
+        RelayToOthers(pkt.data(), pkt.size(), -1);
+    } else {
+        SendToHost(pkt.data(), pkt.size());
+    }
+    // Queue 2 redundant retransmits (35ms apart) so discrete transitions survive UDP packet loss.
+    if (animResends_.size() < 16) {
+        animResends_.push_back({pkt, nowMs + 35, 2});
+    }
+}
+
+std::vector<AnimTransitionEvent> Session::ConsumeAnimTransitions() {
+    std::vector<AnimTransitionEvent> out;
+    out.swap(pendingAnimEvents_);
+    return out;
 }
 
 std::vector<ShotEvent> Session::ConsumeShots() {

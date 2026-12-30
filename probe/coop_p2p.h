@@ -11,7 +11,7 @@
 namespace coop_p2p {
 
 inline constexpr std::uint32_t kProtocolMagic = 0x50325034u; // "4P2P"
-inline constexpr std::uint16_t kProtocolVersion = 2;
+inline constexpr std::uint16_t kProtocolVersion = 3;
 inline constexpr std::uint16_t kDefaultPort = 7777;
 inline constexpr int kMaxPlayers = 4; // Slot 0 = Host (P1), Slots 1..3 = Peers (P2..P4)
 inline constexpr int kMaxRemoteSlots = 3;
@@ -52,9 +52,11 @@ inline constexpr std::uint32_t kIsWalking   = 1u << 6;
 inline constexpr std::uint32_t kIsJumping   = 1u << 7;
 inline constexpr std::uint32_t kIsRagdoll   = 1u << 8;
 inline constexpr std::uint32_t kIsCrouching = 1u << 9;
-inline constexpr std::uint32_t kIsRunning   = 1u << 10;
-inline constexpr std::uint32_t kIsFalling   = 1u << 11;
-inline constexpr std::uint32_t kIsMelee     = 1u << 12;
+inline constexpr std::uint32_t kIsRunning     = 1u << 10;
+inline constexpr std::uint32_t kIsFalling     = 1u << 11;
+inline constexpr std::uint32_t kIsMelee       = 1u << 12;
+inline constexpr std::uint32_t kIsClimbing    = 1u << 13;
+inline constexpr std::uint32_t kIsInteracting = 1u << 14;
 } // namespace PlayerFlags
 
 enum class AnimState : std::uint8_t {
@@ -70,8 +72,12 @@ enum class AnimState : std::uint8_t {
     Combat    = 9,
     Ragdoll   = 10,
     Dead      = 11,
-    InVehicle = 12
+    InVehicle = 12,
+    Interact  = 13,
+    Climb     = 14
 };
+
+const char* AnimStateName(AnimState state);
 
 struct PlayerState {
     std::uint8_t slot = 0; // 0..3
@@ -83,6 +89,8 @@ struct PlayerState {
     Vec3f vel{};
     float heading = 0.0f; // RADIANS [0, 2*pi), matching GTA VI build 1794606036 GET_ENTITY_HEADING
     float moveBlend = 0.0f;
+    float playbackRate = 1.0f; // Animation playback speed multiplier (0.5..2.0)
+    std::uint32_t interactionHash = 0; // Active GTA VI item/NPC interaction hash if any
     Vec3f aimTarget{};
     std::uint32_t weaponHash = 0;
     std::int32_t ammo = 0;
@@ -98,6 +106,34 @@ struct PlayerState {
     Vec3f vehPos{};
     Vec3f vehRot{};
     Vec3f vehVel{};
+};
+
+// Reliable animation & interaction transition event (sent with redundant UDP retransmission
+// and deduplicated per-slot by eventSeq so transitions never get lost or stuck).
+struct AnimTransitionEvent {
+    std::uint8_t slot = 0;
+    std::uint32_t eventSeq = 0;
+    std::uint64_t timestampMs = 0;
+    AnimState fromState = AnimState::Idle;
+    AnimState toState = AnimState::Idle;
+    std::uint32_t animFlags = 0;
+    std::uint32_t interactionHash = 0;
+    std::uint32_t weaponHash = 0;
+    float heading = 0.0f;
+    float moveBlend = 0.0f;
+    float playbackRate = 1.0f;
+    Vec3f pos{};
+};
+
+struct AnimSyncDiagnostics {
+    std::uint8_t slot = 0;
+    AnimState lastReceivedState = AnimState::Idle;
+    std::uint32_t lastReceivedStateSeq = 0;
+    std::uint32_t lastReceivedAnimSeq = 0;
+    std::uint64_t lastAnimTimestampMs = 0;
+    std::uint32_t transitionCount = 0;
+    std::uint32_t outOfOrderDrops = 0;
+    std::uint32_t latencyMs = 0;
 };
 
 struct WorldState {
@@ -165,7 +201,8 @@ enum class PacketType : std::uint8_t {
     RosterUpdate = 12,
     DiscoverReq  = 13,
     DiscoverResp = 14,
-    ServerShutdown = 15
+    ServerShutdown = 15,
+    AnimEvent    = 16
 };
 
 struct DiscoveredHost {
@@ -219,6 +256,9 @@ bool DecodeShotEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& 
 
 std::vector<std::uint8_t> EncodeTeleportEvent(std::uint32_t sessionId, const TeleportEvent& ev);
 bool DecodeTeleportEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, TeleportEvent& out);
+
+std::vector<std::uint8_t> EncodeAnimTransitionEvent(std::uint32_t sessionId, const AnimTransitionEvent& ev);
+bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, AnimTransitionEvent& out);
 
 Mode ParseMode(std::string_view value);
 const char* ModeKey(Mode mode);
@@ -305,8 +345,13 @@ public:
     // Send a friendly-fire damage event to a specific victim slot.
     void SendDamage(std::uint8_t victimSlot, std::int16_t amount, std::uint32_t weaponHash);
 
-    // Inspect peer roster and interpolated state.
+    // Send a reliable animation / interaction transition event (transmitted immediately +
+    // redundantly retransmitted twice to survive UDP packet loss without duplicates).
+    void SendAnimTransition(std::uint64_t nowMs, const AnimTransitionEvent& ev);
+
+    // Inspect peer roster, diagnostics, and interpolated state.
     const std::array<PeerInfo, kMaxPlayers>& Peers() const { return peers_; }
+    const std::array<AnimSyncDiagnostics, kMaxPlayers>& AnimDiagnostics() const { return animDiag_; }
     bool SampleRemotePeer(std::uint8_t peerSlot, std::uint64_t nowMs, PlayerState& out) const;
 
     // Consume queued incoming events since last tick.
@@ -314,6 +359,7 @@ public:
     std::optional<TeleportEvent> ConsumeTeleport();
     std::vector<DamageEvent> ConsumeDamageEvents();
     std::optional<WorldState> ConsumeWorldState();
+    std::vector<AnimTransitionEvent> ConsumeAnimTransitions();
 
     // LAN auto-discovery: broadcast a discovery probe on UDP `port` and poll responses.
     void StartLanScan(std::uint16_t port, std::uint64_t nowMs);
@@ -335,6 +381,7 @@ private:
 
     std::uint32_t txStateSeq_ = 0;
     std::uint32_t txEventSeq_ = 0;
+    std::uint32_t txAnimSeq_ = 0;
     std::uint64_t lastStateSendMs_ = 0;
     std::uint64_t lastHeartbeatMs_ = 0;
     std::uint64_t lastWorldSendMs_ = 0;
@@ -349,11 +396,21 @@ private:
     std::array<PeerInfo, kMaxPlayers> peers_{};
     std::array<PeerInterpolator, kMaxPlayers> interps_{};
     std::array<std::uint32_t, kMaxPlayers> lastEventSeq_{};
+    std::array<std::uint32_t, kMaxPlayers> lastAnimEventSeq_{};
+    std::array<AnimSyncDiagnostics, kMaxPlayers> animDiag_{};
+
+    struct PendingAnimResend {
+        std::vector<std::uint8_t> packet;
+        std::uint64_t nextSendMs = 0;
+        int remaining = 0;
+    };
+    std::vector<PendingAnimResend> animResends_;
 
     std::vector<ShotEvent> pendingShots_;
     std::optional<TeleportEvent> pendingTeleport_;
     std::vector<DamageEvent> pendingDamage_;
     std::optional<WorldState> pendingWorld_;
+    std::vector<AnimTransitionEvent> pendingAnimEvents_;
     std::vector<DiscoveredHost> discoveredHosts_;
     std::uint16_t scanPort_ = kDefaultPort;
     std::uint64_t lastScanBroadcastMs_ = 0;

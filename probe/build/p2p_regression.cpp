@@ -34,6 +34,8 @@ bool test_wire_encoding_and_validation() {
     in.vel = {12.0f, -4.5f, 0.25f};
     in.heading = 4.75f; // radians
     in.moveBlend = 2.25f;
+    in.playbackRate = 1.15f;
+    in.interactionHash = 0xAABBCCDDu;
     in.aimTarget = {140.0f, -200.0f, 19.5f};
     in.weaponHash = 0x1B06D571u;
     in.ammo = 64;
@@ -56,8 +58,29 @@ bool test_wire_encoding_and_validation() {
     if (sid != 0x12345678u || out.slot != 2 || out.sequence != 42 || out.timestampMs != in.timestampMs ||
         out.flags != in.flags || out.animState != coop_p2p::AnimState::InVehicle) return false;
     if (!nearf(out.pos.x, in.pos.x) || !nearf(out.heading, in.heading, 0.001f) || !nearf(out.moveBlend, in.moveBlend) ||
+        !nearf(out.playbackRate, in.playbackRate, 0.01f) || out.interactionHash != in.interactionHash ||
         out.charHash != in.charHash || out.outfitHash != in.outfitHash ||
         out.vehSeat != -1 || out.vehModel != in.vehModel) return false;
+
+    // AnimTransitionEvent round-trip encoding & validation.
+    coop_p2p::AnimTransitionEvent aev{};
+    aev.slot = 1;
+    aev.eventSeq = 7;
+    aev.timestampMs = 999888ull;
+    aev.fromState = coop_p2p::AnimState::Walk;
+    aev.toState = coop_p2p::AnimState::Interact;
+    aev.animFlags = coop_p2p::PlayerFlags::kIsInteracting;
+    aev.interactionHash = 0xCAFE1234u;
+    aev.weaponHash = 0x1B06D571u;
+    aev.heading = 2.25f;
+    aev.moveBlend = 1.0f;
+    aev.playbackRate = 1.05f;
+    aev.pos = {10.0f, 20.0f, 30.0f};
+    const auto abytes = coop_p2p::EncodeAnimTransitionEvent(0x12345678u, aev);
+    coop_p2p::AnimTransitionEvent aout{};
+    if (!coop_p2p::DecodeAnimTransitionEvent(abytes.data(), abytes.size(), sid, aout)) return false;
+    if (aout.slot != 1 || aout.eventSeq != 7 || aout.fromState != coop_p2p::AnimState::Walk ||
+        aout.toState != coop_p2p::AnimState::Interact || aout.interactionHash != 0xCAFE1234u) return false;
 
     // Truncated packet must fail cleanly.
     if (coop_p2p::DecodePlayerState(bytes.data(), bytes.size() - 5, sid, out)) return false;
@@ -547,10 +570,17 @@ bool test_dedicated_server_four_players() {
         return false;
     }
 
-    // Host WorldSync, Shot, and Teleport must relay through p2p_server.exe.
+    // Host WorldSync, Shot, AnimEvent, and Teleport must relay through p2p_server.exe.
     host.BroadcastWorldState(now, {20, 15, 30, 3, 0x55667788u}, true);
     c1.SendShot({55.0f, 65.0f, 71.0f}, {90.0f, 95.0f, 71.0f}, 0x1B06D571u);
     host.SendTeleport({200.0f, 300.0f, 40.0f}, 3.14f);
+    coop_p2p::AnimTransitionEvent interactEv{};
+    interactEv.fromState = coop_p2p::AnimState::Walk;
+    interactEv.toState = coop_p2p::AnimState::Interact;
+    interactEv.animFlags = coop_p2p::PlayerFlags::kIsInteracting;
+    interactEv.interactionHash = 0x1234ABCDu;
+    interactEv.pos = st1.pos;
+    c1.SendAnimTransition(now, interactEv);
 
     for (int step = 0; step < 12; ++step) {
         now += 40;
@@ -564,9 +594,15 @@ bool test_dedicated_server_four_players() {
     const auto ws = c2.ConsumeWorldState();
     const auto shots = c3.ConsumeShots();
     const auto tp = c1.ConsumeTeleport();
+    const auto animsHost = host.ConsumeAnimTransitions();
+    const auto animsC2 = c2.ConsumeAnimTransitions();
     const bool okRelay = ws && ws->hour == 20 && ws->weatherHash == 0x55667788u &&
                          !shots.empty() && shots[0].weaponHash == 0x1B06D571u &&
-                         tp && nearf(tp->targetPos.x, 200.0f);
+                         tp && nearf(tp->targetPos.x, 200.0f) &&
+                         animsHost.size() == 1 && animsHost[0].slot == 1 &&
+                         animsHost[0].toState == coop_p2p::AnimState::Interact &&
+                         animsHost[0].interactionHash == 0x1234ABCDu &&
+                         animsC2.size() == 1 && animsC2[0].slot == 1;
 
     host.Stop(); // Sends ServerShutdown to p2p_server.exe
     c1.Stop();
@@ -575,6 +611,78 @@ bool test_dedicated_server_four_players() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.Stop();
     return okRelay;
+}
+
+// Scenarios 1, 3, 6, 8, 9, 10: Idle, simultaneous walking, start/stop, combat, NPC/story interactions,
+// and deduplicated reliable AnimTransitionEvent delivery.
+bool test_anim_transitions_and_interactions() {
+    coop_p2p::Session host, guest;
+    std::uint64_t now = 60000;
+    if (!host.StartHost(0, "AnimHost", now)) return false;
+    const std::uint16_t port = host.BoundPort();
+    if (!guest.StartClient("127.0.0.1", port, "AnimGuest", now)) return false;
+
+    coop_p2p::PlayerState stH{}, stG{};
+    stH.animState = coop_p2p::AnimState::Idle;
+    stG.animState = coop_p2p::AnimState::Idle;
+    stH.pos = {10.0f, 10.0f, 10.0f};
+    stG.pos = {14.0f, 10.0f, 10.0f};
+
+    for (int i = 0; i < 15; ++i) {
+        now += 33;
+        host.Poll(now, stH, 30);
+        guest.Poll(now, stG, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (!guest.IsConnected()) return false;
+
+    // Both walking simultaneously + transition sequence: Idle -> Walk -> Crouch -> Combat -> Interact -> Idle.
+    const std::vector<coop_p2p::AnimState> seq = {
+        coop_p2p::AnimState::Walk,
+        coop_p2p::AnimState::Crouch,
+        coop_p2p::AnimState::Combat,
+        coop_p2p::AnimState::Interact,
+        coop_p2p::AnimState::Idle
+    };
+    std::vector<coop_p2p::AnimState> observedByHost;
+    coop_p2p::AnimState prev = coop_p2p::AnimState::Idle;
+    for (const auto target : seq) {
+        coop_p2p::AnimTransitionEvent ev{};
+        ev.fromState = prev;
+        ev.toState = target;
+        ev.interactionHash = (target == coop_p2p::AnimState::Interact) ? 0xBEEF0001u : 0u;
+        ev.pos = stG.pos;
+        guest.SendAnimTransition(now, ev);
+        prev = target;
+        stG.animState = target;
+        stH.animState = coop_p2p::AnimState::Walk;
+        stH.pos.x += 0.2f;
+        stG.pos.y += 0.2f;
+
+        for (int i = 0; i < 5; ++i) {
+            now += 35;
+            host.Poll(now, stH, 30);
+            guest.Poll(now, stG, 30);
+            for (const auto& rx : host.ConsumeAnimTransitions()) {
+                observedByHost.push_back(rx.toState);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    }
+
+    // Verify all 5 transitions arrived exactly once (redundant retransmits deduplicated!).
+    if (observedByHost != seq) {
+        std::fprintf(stderr, "AnimTransitionEvent sequence mismatch: got %zu events (expected %zu)\n",
+                     observedByHost.size(), seq.size());
+        return false;
+    }
+    if (host.AnimDiagnostics()[1].transitionCount != seq.size()) return false;
+
+    guest.Stop();
+    host.Stop();
+    std::printf("  [PASS] Scenarios 1,3,6,8,9,10: Reliable AnimTransitions & Interactions (%zu/5 deduplicated)\n",
+                observedByHost.size());
+    return true;
 }
 
 } // namespace
@@ -590,6 +698,10 @@ int main() {
     }
     if (!test_two_player_positioning_and_animations()) {
         std::fprintf(stderr, "FAIL: test_two_player_positioning_and_animations\n");
+        return 1;
+    }
+    if (!test_anim_transitions_and_interactions()) {
+        std::fprintf(stderr, "FAIL: test_anim_transitions_and_interactions\n");
         return 1;
     }
     if (!test_latency_and_packet_loss()) {

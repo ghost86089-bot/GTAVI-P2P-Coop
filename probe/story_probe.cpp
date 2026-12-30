@@ -445,12 +445,19 @@ struct CloneSlot {
     std::uint64_t lastRemoteTaskMs = 0;
     std::uint64_t remoteJumpHoldUntilMs = 0;
     std::uint64_t lastRemoteDuckMs = 0;
+    std::uint64_t lastRemoteDiagLogMs = 0;
+    std::uint32_t lastAppliedAnimSeq = 0;
+    std::uint32_t lastRemoteInteraction = 0;
     std::uint32_t lastRemoteWeapon = 0;
     std::uint32_t lastRemoteOutfit = 0;
     bool loggedRemoteAppearance = false;
     bool prevRemoteJumping = false;
     bool prevRemoteFalling = false;
+    bool prevRemoteCrouching = false;
     bool prevRemoteAiming = false;
+    bool prevRemoteClimbing = false;
+    bool pendingAnimTransition = false;
+    coop_p2p::AnimTransitionEvent queuedAnimTransition{};
 };
 
 struct ProtagonistCombatState {
@@ -4166,6 +4173,8 @@ void run(void*) {
     bool p2pPrevLocalShooting = false;
     bool p2pPrevLocalFalling = false;
     std::uint64_t p2pLocalLandUntilMs = 0;
+    coop_p2p::AnimState p2pPrevLocalAnimState = coop_p2p::AnimState::Idle;
+    std::uint32_t p2pPrevLocalInteraction = 0;
     std::uint64_t p2pLastShotSentMs = 0;
     std::uint32_t p2pAppliedWeather = 0;
     const auto start_p2p_host_with_server = [&](std::uint16_t port, const std::string& name, std::uint64_t now, std::string& outErr) -> bool {
@@ -4353,6 +4362,12 @@ void run(void*) {
     const bool hasIsFalling   = has("IS_PED_FALLING");
     const bool hasIsJumping   = has("IS_PED_JUMPING");
     const bool hasIsDucking   = has("IS_PED_DUCKING");
+    const bool hasIsClimbing  = has("IS_PED_CLIMBING");
+    const bool hasIsVaulting  = has("IS_PED_VAULTING");
+    const bool hasTaskClimb   = has("TASK_CLIMB");
+    const bool hasItemInteractRun   = has("IS_PED_RUNNING_TASK_ITEM_INTERACTION");
+    const bool hasItemInteractGet   = has("GET_ITEM_INTERACTION_STATE");
+    const bool hasItemInteractSet   = has("_SET_ITEM_INTERACTION_STATE");
     const bool hasTaskDuck    = has("TASK_DUCK");
     const bool hasAchieveHdg  = has("TASK_ACHIEVE_HEADING");
     const bool hasGetPersCharFromPed = has("_GET_PERSCHAR_INDEX_FROM_PED_INDEX");
@@ -6378,6 +6393,8 @@ void run(void*) {
             } else {
                 for (int i = 0; i < static_cast<int>(clones.size()); ++i) {
                     auto& c = clones[i];
+                    // Ownership rule: never let local couch-coop auto-reunite hijack or clear tasks on a remote multiplayer peer.
+                    if (c.isRemotePeer) continue;
                     if (!is_owned_clone(c.actor, player)) continue;
                     Vec3 target = spot_near_player(player, hasForward, static_cast<int>(c.slotId));
                     if (finite(target)) {
@@ -6460,6 +6477,16 @@ void run(void*) {
             if (localFalling) localState.flags |= coop_p2p::PlayerFlags::kIsFalling;
             const bool localCrouching = hasIsDucking && A::IS_PED_DUCKING(player);
             if (localCrouching) localState.flags |= coop_p2p::PlayerFlags::kIsCrouching;
+            const bool localClimbing = (hasIsClimbing && A::IS_PED_CLIMBING(player)) ||
+                                       (hasIsVaulting && A::IS_PED_VAULTING(player));
+            if (localClimbing) localState.flags |= coop_p2p::PlayerFlags::kIsClimbing;
+            const bool localInteracting = hasItemInteractRun && A::IS_PED_RUNNING_TASK_ITEM_INTERACTION(player, true);
+            if (localInteracting) {
+                localState.flags |= coop_p2p::PlayerFlags::kIsInteracting;
+                if (hasItemInteractGet) {
+                    localState.interactionHash = A::GET_ITEM_INTERACTION_STATE(player);
+                }
+            }
             if (p2pPrevLocalFalling && !localFalling && !localDead && !localRagdoll) {
                 p2pLocalLandUntilMs = tNow + 250;
             }
@@ -6546,9 +6573,11 @@ void run(void*) {
             if (localDead) localState.animState = coop_p2p::AnimState::Dead;
             else if (localRagdoll) localState.animState = coop_p2p::AnimState::Ragdoll;
             else if ((localState.flags & coop_p2p::PlayerFlags::kInVehicle) != 0) localState.animState = coop_p2p::AnimState::InVehicle;
+            else if (localClimbing) localState.animState = coop_p2p::AnimState::Climb;
             else if (localJumping) localState.animState = coop_p2p::AnimState::Jump;
             else if (localFalling) localState.animState = coop_p2p::AnimState::Fall;
             else if (tNow < p2pLocalLandUntilMs) localState.animState = coop_p2p::AnimState::Land;
+            else if (localInteracting) localState.animState = coop_p2p::AnimState::Interact;
             else if (localShooting || localMelee) localState.animState = coop_p2p::AnimState::Combat;
             else if (localAiming) localState.animState = coop_p2p::AnimState::Aim;
             else if (localCrouching) localState.animState = coop_p2p::AnimState::Crouch;
@@ -6556,6 +6585,26 @@ void run(void*) {
             else if (localRunning) localState.animState = coop_p2p::AnimState::Run;
             else if (localWalking) localState.animState = coop_p2p::AnimState::Walk;
             else localState.animState = coop_p2p::AnimState::Idle;
+            localState.playbackRate = 1.0f;
+
+            // Emit a reliable AnimTransitionEvent whenever the local player's animation or interaction state changes.
+            if (p2pSession.IsConnected() &&
+                (localState.animState != p2pPrevLocalAnimState ||
+                 localState.interactionHash != p2pPrevLocalInteraction)) {
+                coop_p2p::AnimTransitionEvent aev{};
+                aev.fromState = p2pPrevLocalAnimState;
+                aev.toState = localState.animState;
+                aev.animFlags = localState.flags;
+                aev.interactionHash = localState.interactionHash;
+                aev.weaponHash = localState.weaponHash;
+                aev.heading = localState.heading;
+                aev.moveBlend = localState.moveBlend;
+                aev.playbackRate = localState.playbackRate;
+                aev.pos = localState.pos;
+                p2pSession.SendAnimTransition(tNow, aev);
+                p2pPrevLocalAnimState = localState.animState;
+                p2pPrevLocalInteraction = localState.interactionHash;
+            }
 
             if (localShooting && (!p2pPrevLocalShooting || tNow - p2pLastShotSentMs >= 120)) {
                 p2pLastShotSentMs = tNow;
@@ -6626,6 +6675,18 @@ void run(void*) {
                         A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(
                             from, to, 35, true, shot.weaponHash, it->actor, false, 250.0f, false);
                     }
+                }
+            }
+
+            // Dispatch reliable animation & interaction transitions to their target remote clone slots.
+            for (const auto& aev : p2pSession.ConsumeAnimTransitions()) {
+                const int cloneSlot = p2pSession.PeerSlotToCloneSlot(aev.slot);
+                if (cloneSlot < 0) continue;
+                const auto it = find_active_clone(clones, static_cast<std::size_t>(cloneSlot));
+                if (it == clones.end()) continue;
+                if (aev.eventSeq > it->lastAppliedAnimSeq) {
+                    it->queuedAnimTransition = aev;
+                    it->pendingAnimTransition = true;
                 }
             }
 
@@ -7485,8 +7546,17 @@ void run(void*) {
                                 A::SET_ENTITY_HEALTH(c.actor, rs.health, Ref{}, false, false);
                             }
                         }
-                        // Sync equipped weapon
+                        // Sync equipped weapon (arm the clone with the matching weapon loadout first so
+                        // SET_CURRENT_PED_WEAPON actually equips firearms on remote players!)
                         if (hasSetWeapon && rs.weaponHash != 0 && rs.weaponHash != c.lastRemoteWeapon) {
+                            const std::uint32_t unarmed = joaat("WEAPON_UNARMED");
+                            if (rs.weaponHash != unarmed) {
+                                const std::uint32_t loadout = loadout_for_weapon_group(rs.weaponHash, hasWpnGroup);
+                                if (!c.armed || c.activeLoadout != loadout) {
+                                    arm_clone(c, hasGiveWpnCol, loadout);
+                                }
+                                grant_ammo_to_ped(c.actor, rs.weaponHash, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                            }
                             c.lastRemoteWeapon = rs.weaponHash;
                             A::SET_CURRENT_PED_WEAPON(c.actor, rs.weaponHash, true, 0, false, false, 4);
                         }
@@ -7581,6 +7651,18 @@ void run(void*) {
                                 if (valid(curVeh)) A::TASK_LEAVE_VEHICLE(c.actor, curVeh, 0, Ref{}, 0, 0);
                             }
 
+                            // Apply any reliable AnimTransitionEvent immediately so state changes never lag behind
+                            // the interpolation buffer or stay stuck when a movement packet is lost.
+                            const bool hasReliableTransition = c.pendingAnimTransition;
+                            if (c.pendingAnimTransition) {
+                                const auto& ev = c.queuedAnimTransition;
+                                rs.animState = ev.toState;
+                                rs.flags = ev.animFlags;
+                                if (ev.interactionHash != 0) rs.interactionHash = ev.interactionHash;
+                                c.lastAppliedAnimSeq = ev.eventSeq;
+                                c.pendingAnimTransition = false;
+                            }
+
                             const float dx = finite(cpos) ? (targetPos.x - cpos.x) : 0.0f;
                             const float dy = finite(cpos) ? (targetPos.y - cpos.y) : 0.0f;
                             const float dz = finite(cpos) ? (targetPos.z - cpos.z) : 0.0f;
@@ -7602,6 +7684,11 @@ void run(void*) {
                                                        rs.animState == coop_p2p::AnimState::Fall;
                             const bool remoteCrouching = (rs.flags & coop_p2p::PlayerFlags::kIsCrouching) != 0 ||
                                                          rs.animState == coop_p2p::AnimState::Crouch;
+                            const bool remoteClimbing = (rs.flags & coop_p2p::PlayerFlags::kIsClimbing) != 0 ||
+                                                        rs.animState == coop_p2p::AnimState::Climb;
+                            const bool remoteInteracting = (rs.flags & coop_p2p::PlayerFlags::kIsInteracting) != 0 ||
+                                                           rs.animState == coop_p2p::AnimState::Interact;
+                            const bool stateChanged = hasReliableTransition || (rs.animState != c.lastRemoteAnimState);
 
                             if (dist > 4.5f) {
                                 // Large desync or teleport (> 4.5 m): snap cleanly without sliding.
@@ -7611,8 +7698,13 @@ void run(void*) {
                                 c.remoteLocomotionActive = false;
                                 c.lastRemoteTaskHdgRad = -10.0f;
                             } else {
-                                // 1. Jump / Fall / Land state transitions (never interrupt mid-jump animation)
-                                if (remoteJumping && !c.prevRemoteJumping && hasJump) {
+                                // 1. Climb / Vault / Jump / Fall / Land transitions (never interrupt mid-air animation)
+                                if (remoteClimbing && !c.prevRemoteClimbing && hasTaskClimb) {
+                                    A::TASK_CLIMB(c.actor, true);
+                                    c.remoteJumpHoldUntilMs = tNow + 550;
+                                    c.remoteLocomotionActive = false;
+                                    c.lastRemoteTaskMs = tNow;
+                                } else if (remoteJumping && !c.prevRemoteJumping && hasJump) {
                                     A::TASK_JUMP(c.actor, false);
                                     c.remoteJumpHoldUntilMs = tNow + 350;
                                     c.remoteLocomotionActive = false;
@@ -7629,14 +7721,28 @@ void run(void*) {
                                 const float hdgDelta = coop_p2p::WrapHeadingDeltaRad(headingRad - curHdgRad);
                                 const float absHdgErr = std::fabs(hdgDelta);
 
-                                // 3. Crouch state (edge-triggered + gentle refresh so ducking never resets every tick)
+                                // 3. Crouch & Interaction transitions (clean stand-up when leaving crouch!)
                                 if (remoteCrouching && !airborne && hasTaskDuck &&
-                                    (c.lastRemoteAnimState != coop_p2p::AnimState::Crouch || tNow - c.lastRemoteDuckMs >= 850)) {
+                                    (!c.prevRemoteCrouching || tNow - c.lastRemoteDuckMs >= 850)) {
                                     c.lastRemoteDuckMs = tNow;
                                     A::TASK_DUCK(c.actor, 1200);
+                                } else if (!remoteCrouching && c.prevRemoteCrouching && !airborne) {
+                                    // Immediately end crouch animation when remote player stands up.
+                                    if (hasStand) A::TASK_STAND_STILL(c.actor, 150);
+                                    else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, false, false);
+                                    c.remoteLocomotionActive = false;
                                 }
 
-                                // 4. Locomotion & Idle state machine (event/delta-driven to prevent animation resets)
+                                if (remoteInteracting && hasItemInteractSet && rs.interactionHash != 0 &&
+                                    rs.interactionHash != c.lastRemoteInteraction) {
+                                    A::_SET_ITEM_INTERACTION_STATE(c.actor, rs.interactionHash, 1.0f);
+                                    c.lastRemoteInteraction = rs.interactionHash;
+                                } else if (!remoteInteracting && c.lastRemoteInteraction != 0) {
+                                    c.lastRemoteInteraction = 0;
+                                }
+
+                                // 4. Locomotion & Idle state machine (straight-line velocity-scaled target prevents
+                                // indoor navmesh detours and overshoot when stopping!)
                                 const float vLen = std::hypot(targetVel.x, targetVel.y);
                                 float syncPace = 0.0f;
                                 if (remoteSprinting) {
@@ -7645,11 +7751,13 @@ void run(void*) {
                                     syncPace = std::clamp(rs.moveBlend > 1.5f ? rs.moveBlend : 2.1f, 1.8f, 2.5f);
                                 } else if (remoteWalking) {
                                     syncPace = std::clamp(rs.moveBlend > 0.4f ? rs.moveBlend : 1.0f, 0.7f, 1.4f);
-                                } else if (rs.moveBlend > 0.15f) {
+                                } else if (rs.moveBlend > 0.15f && rs.animState != coop_p2p::AnimState::Idle) {
                                     syncPace = std::clamp(rs.moveBlend, 0.6f, 3.0f);
                                 }
 
-                                const bool moving = (syncPace > 0.15f) || (vLen > 0.30f) || (horizDist > 0.45f);
+                                const bool remoteExplicitIdle = (rs.animState == coop_p2p::AnimState::Idle) && vLen < 0.22f;
+                                const bool moving = (!remoteExplicitIdle && (syncPace > 0.15f || vLen > 0.25f)) ||
+                                                    (horizDist > 0.55f);
                                 float taskPace = 0.0f;
                                 if (moving) {
                                     taskPace = syncPace > 0.15f ? syncPace : (horizDist > 1.6f ? 2.4f : 1.15f);
@@ -7658,7 +7766,7 @@ void run(void*) {
                                 }
 
                                 if (airborne) {
-                                    // Match jump/fall arc smoothly without overriding jump animation with a walk task.
+                                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                                     if (hasSetEntityVel && dist > 0.15f) {
                                         const float vx = std::clamp(targetVel.x + dx * 2.0f, -10.0f, 10.0f);
                                         const float vy = std::clamp(targetVel.y + dy * 2.0f, -10.0f, 10.0f);
@@ -7669,35 +7777,38 @@ void run(void*) {
                                 } else if (remoteAiming && hasAimWalkTask) {
                                     const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
                                     Vec3 dest = targetPos;
-                                    if (vLen > 0.30f) {
-                                        dest.x += (targetVel.x / vLen) * 2.5f;
-                                        dest.y += (targetVel.y / vLen) * 2.5f;
+                                    if (vLen > 0.25f) {
+                                        const float look = std::clamp(vLen * 0.45f, 0.6f, 1.8f);
+                                        dest.x += (targetVel.x / vLen) * look;
+                                        dest.y += (targetVel.y / vLen) * look;
                                     }
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
-                                    const bool needAimRefresh = !c.prevRemoteAiming ||
-                                        (tNow - c.lastRemoteTaskMs >= 260) ||
+                                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate, 0.85f, 1.20f));
+                                    const bool needAimRefresh = stateChanged || !c.prevRemoteAiming ||
+                                        (tNow - c.lastRemoteTaskMs >= 240) ||
                                         (c.lastRemoteTaskHdgRad < 0.0f) ||
-                                        (std::fabs(coop_p2p::WrapHeadingDeltaRad(headingRad - c.lastRemoteTaskHdgRad)) > 0.30f);
+                                        (std::fabs(coop_p2p::WrapHeadingDeltaRad(headingRad - c.lastRemoteTaskHdgRad)) > 0.28f);
                                     if (needAimRefresh && finite(aimPt)) {
                                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(
-                                            c.actor, dest, aimPt, taskPace, 0.5f, 0, 1, 0, Ref{});
+                                            c.actor, dest, aimPt, taskPace, 0.4f, 0, 1, 0, Ref{});
                                         c.lastRemoteTaskMs = tNow;
                                         c.lastRemoteTaskHdgRad = headingRad;
                                         c.lastRemoteTaskPace = taskPace;
                                         c.lastRemoteTaskDest = dest;
                                         c.remoteLocomotionActive = true;
                                     }
-                                    if (hasHeading && absHdgErr > 0.45f) A::SET_ENTITY_HEADING(c.actor, headingRad);
+                                    if (hasHeading && absHdgErr > 0.40f) A::SET_ENTITY_HEADING(c.actor, headingRad);
                                 } else if (moving) {
-                                    // Project walk target ahead along velocity (like local clones) so the ped never
-                                    // decelerates into an arrival stop mid-stride.
+                                    // Velocity-scaled short lookahead (0.7m..2.2m) + TASK_GO_STRAIGHT_TO_COORD so
+                                    // remote players mirror exact direction even inside interiors without navmesh detours.
                                     Vec3 dest = targetPos;
                                     float moveDirHdg = headingRad;
-                                    if (vLen > 0.30f) {
+                                    if (vLen > 0.25f) {
                                         const float ux = targetVel.x / vLen;
                                         const float uy = targetVel.y / vLen;
-                                        dest.x = targetPos.x + ux * 3.5f;
-                                        dest.y = targetPos.y + uy * 3.5f;
+                                        const float lookahead = std::clamp(vLen * 0.40f, 0.7f, 2.2f);
+                                        dest.x = targetPos.x + ux * lookahead;
+                                        dest.y = targetPos.y + uy * lookahead;
                                         moveDirHdg = coop_p2p::NormalizeHeadingRad(std::atan2(-ux, uy));
                                     } else if (horizDist > 0.25f) {
                                         moveDirHdg = coop_p2p::NormalizeHeadingRad(std::atan2(-dx / horizDist, dy / horizDist));
@@ -7706,18 +7817,17 @@ void run(void*) {
                                     const float turnDelta = c.lastRemoteTaskHdgRad >= 0.0f
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
-                                    const bool destShifted = dist_sq(dest, c.lastRemoteTaskDest) > 0.50f * 0.50f;
-                                    const bool needWalkRefresh = !c.remoteLocomotionActive || c.prevRemoteAiming ||
-                                        turnDelta > 0.25f ||
-                                        std::fabs(taskPace - c.lastRemoteTaskPace) > 0.35f ||
-                                        ((tNow - c.lastRemoteTaskMs >= 320) && destShifted);
+                                    const bool destShifted = dist_sq(dest, c.lastRemoteTaskDest) > 0.40f * 0.40f;
+                                    const bool needWalkRefresh = stateChanged || !c.remoteLocomotionActive || c.prevRemoteAiming ||
+                                        turnDelta > 0.22f ||
+                                        std::fabs(taskPace - c.lastRemoteTaskPace) > 0.30f ||
+                                        ((tNow - c.lastRemoteTaskMs >= 260) && destShifted);
 
                                     if (needWalkRefresh) {
-                                        const bool sharpTurn = c.remoteLocomotionActive && turnDelta > 1.1f;
-                                        if ((sharpTurn || horizDist < 1.4f) && hasStraightWalkTask) {
+                                        if (hasStraightWalkTask) {
                                             A::TASK_GO_STRAIGHT_TO_COORD(
                                                 c.actor, dest.x, dest.y, dest.z,
-                                                taskPace, 0, -1, 0, headingRad, 0.5f, 0);
+                                                taskPace, 0, -1, 0, headingRad, 0.35f, 0);
                                         } else if (hasWalkTask) {
                                             A::TASK_GO_TO_COORD_ANY_MEANS(
                                                 c.actor, dest, taskPace, Ref{}, false, 0, 0.0f);
@@ -7730,14 +7840,16 @@ void run(void*) {
                                     }
 
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
-                                    if (hasHeading && absHdgErr > 0.85f) {
-                                        // Gently step heading only when far off so animations turn smoothly.
+                                    if (hasMoveRate) {
+                                        // Subtle playback-speed correction (0.90..1.18x) to close timing drift naturally.
+                                        const float catchupBoost = horizDist > 0.55f ? std::min(0.18f, (horizDist - 0.55f) * 0.12f) : 0.0f;
+                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.90f, 1.18f));
+                                    }
+                                    if (hasHeading && absHdgErr > 0.70f) {
                                         const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.35f);
                                         A::SET_ENTITY_HEADING(c.actor, stepHdg);
                                     }
 
-                                    // Gentle damped horizontal drift correction ONLY when error > 0.35 m so the ped
-                                    // stays tightly aligned with world space without skating or fighting foot-plant!
                                     if (hasSetEntityVel && horizDist > 0.35f) {
                                         float vx = targetVel.x + dx * 2.2f;
                                         float vy = targetVel.y + dy * 2.2f;
@@ -7762,7 +7874,9 @@ void run(void*) {
                                     // Idle: issue TASK_STAND_STILL ONCE on transition from moving/aiming so natural
                                     // idle animations play smoothly without ever freezing or resetting every packet.
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, 0.0f);
-                                    if (c.remoteLocomotionActive || c.prevRemoteAiming) {
+                                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
+                                    if (c.remoteLocomotionActive || c.prevRemoteAiming ||
+                                        (stateChanged && c.lastRemoteAnimState != coop_p2p::AnimState::Idle)) {
                                         if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                                         else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, false, false);
                                         c.remoteLocomotionActive = false;
@@ -7770,9 +7884,9 @@ void run(void*) {
                                         c.lastRemoteTaskPace = 0.0f;
                                         c.lastRemoteTaskMs = tNow;
                                     }
-                                    if (absHdgErr > 0.35f) {
-                                        if (hasAchieveHdg && absHdgErr < 1.2f && (tNow - c.lastRemoteTaskMs >= 300)) {
-                                            A::TASK_ACHIEVE_HEADING(c.actor, headingRad, 350);
+                                    if (absHdgErr > 0.30f) {
+                                        if (hasAchieveHdg && absHdgErr < 1.2f && (tNow - c.lastRemoteTaskMs >= 260)) {
+                                            A::TASK_ACHIEVE_HEADING(c.actor, headingRad, 300);
                                             c.lastRemoteTaskMs = tNow;
                                         } else if (hasHeading) {
                                             const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.25f);
@@ -7781,9 +7895,34 @@ void run(void*) {
                                     }
                                 }
 
+                                // Animation synchronization diagnostics (logged on transitions and every 5s).
+                                if ((stateChanged && tNow - c.lastRemoteDiagLogMs >= 350) ||
+                                    (tNow - c.lastRemoteDiagLogMs >= 5000)) {
+                                    c.lastRemoteDiagLogMs = tNow;
+                                    const auto& diag = p2pSession.AnimDiagnostics()[peerSlot];
+                                    char dmsg[256];
+                                    std::snprintf(dmsg, sizeof(dmsg),
+                                                  "anim_sync: P%d %s->%s stateSeq=%u animSeq=%u/%u ts=%llu ping=%ums blend=%.2f posErr=%.2fm hdgErr=%.2frad drops=%u",
+                                                  peerSlot + 1,
+                                                  coop_p2p::AnimStateName(c.lastRemoteAnimState),
+                                                  coop_p2p::AnimStateName(rs.animState),
+                                                  diag.lastReceivedStateSeq,
+                                                  diag.lastReceivedAnimSeq,
+                                                  c.lastAppliedAnimSeq,
+                                                  static_cast<unsigned long long>(rs.timestampMs),
+                                                  diag.latencyMs,
+                                                  rs.moveBlend,
+                                                  dist,
+                                                  absHdgErr,
+                                                  diag.outOfOrderDrops);
+                                    api->log(dmsg);
+                                }
+
                                 c.prevRemoteJumping = remoteJumping;
                                 c.prevRemoteFalling = remoteFalling;
+                                c.prevRemoteCrouching = remoteCrouching;
                                 c.prevRemoteAiming = remoteAiming;
+                                c.prevRemoteClimbing = remoteClimbing;
                                 c.lastRemoteAnimState = rs.animState;
                             }
                         }
