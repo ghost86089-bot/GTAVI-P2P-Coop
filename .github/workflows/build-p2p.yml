@@ -69,13 +69,16 @@ jobs:
           Copy-Item 'docs/P2P-COOP.md' "$stage/docs/P2P-COOP.md"
           Copy-Item 'LICENSE' "$stage/LICENSE"
           Copy-Item 'THIRD_PARTY_NOTICES.md' "$stage/THIRD_PARTY_NOTICES.md"
-          Compress-Archive -Path "$stage/*" -DestinationPath 'dist/GTAVI-P2P-Coop-Windows-x64.zip' -Force
+          $ver = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $zipName = "GTAVI-P2P-Coop-$ver.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$zipName" -Force
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Upload compiled mod artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GTAVI-P2P-Coop-Windows-x64
-          path: dist/GTAVI-P2P-Coop-Windows-x64.zip
+          name: GTAVI-P2P-Coop-${{ github.ref_name }}
+          path: dist/${{ env.ZIP_NAME }}
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
@@ -84,6 +87,6 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag dist/GTAVI-P2P-Coop-Windows-x64.zip `
+          gh release create $tag "dist/$env:ZIP_NAME" `
             --title "GTAVI-P2P-Coop $tag" `
-            --notes "Universal 2-4 Player Peer-to-Peer (UDP) Co-op mod for GTA VI Story Mode (includes ScriptHook VI core + NativeDB). For **Suspect Launcher**, drag and drop this ZIP onto the launcher window — or extract and double-click **Install-GTAVI-P2P-Coop.cmd**."
+            --notes "Universal 2-4 Player Multiplayer Co-op mod for GTA VI Story Mode (includes ScriptHook VI core + NativeDB + dedicated Radmin/LAN UDP server). Extract and double-click **Install-GTAVI-P2P-Coop.cmd**."
