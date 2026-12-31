@@ -27,7 +27,7 @@ enum class Operation {
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
     ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut,
     P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered,
-    P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard
+    P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard, P2PToggleGhost
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -137,6 +137,7 @@ struct View {
     std::string p2pLastError;
     std::vector<P2PPeerRow> p2pPeers;
     bool p2pLanScanning = false;
+    bool p2pGhostActive = false;
     std::vector<P2PDiscoveredRow> p2pDiscovered;
     bool operator==(const View& other) const {
         return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
@@ -160,6 +161,7 @@ struct View {
             p2pTraffic == other.p2pTraffic &&
             p2pHasMultipleIps == other.p2pHasMultipleIps && p2pLastError == other.p2pLastError &&
             p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
+            p2pGhostActive == other.p2pGhostActive &&
             p2pDiscovered == other.p2pDiscovered;
     }
 };
@@ -196,6 +198,9 @@ public:
         if (!view.p2pActive) {
             Button(mp, "Host Session (Tailscale P2P)", {Operation::P2PHost})
                 .Hint("Host peer-to-peer on UDP 7777 and copy your Tailscale invite");
+            Button(mp, "Test with Ghost Player", {Operation::P2PToggleGhost})
+                .Tag("Solo Test", kTagCreating)
+                .Hint("Host locally and connect a real UDP ghost P2 that mirrors your movement & animations");
             Button(mp, "Join from Clipboard Invite", {Operation::P2PJoinClipboard})
                 .Hint("Copy your friend's Tailscale invite (or 100.x IP:Port) and click here");
             Button(mp, "Join Session", {Operation::P2PJoin})
@@ -224,6 +229,9 @@ public:
                 }
                 Button(mp, "Summon all players to me", {Operation::Reunite})
                     .Hint("Teleport all connected players to your location");
+                Button(mp, view.p2pGhostActive ? "Stop Ghost Player (Test)" : "Spawn Ghost Player (Test)", {Operation::P2PToggleGhost})
+                    .Tag(view.p2pGhostActive ? "Active" : "Test", view.p2pGhostActive ? kTagOn : kTagMuted)
+                    .Hint("Connect a real UDP loopback ghost P2 that mirrors your position & animations 2.2m away");
             } else if (view.p2pConnected) {
                 Button(mp, "Teleport to Host", {Operation::P2PTeleportToHost})
                     .Hint("Warp your character to the host's current position");

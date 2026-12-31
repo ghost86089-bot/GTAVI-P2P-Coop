@@ -510,6 +510,65 @@ bool test_tailscale_ip_and_peer_discovery() {
     return true;
 }
 
+bool test_ghost_player_mirror_loopback() {
+    coop_p2p::Session host, ghost;
+    std::uint64_t now = 70000;
+    if (!host.StartHost(0, "HostP1", now)) return false;
+    const std::uint16_t port = host.BoundPort();
+    if (!ghost.StartClient("127.0.0.1", port, "GhostTest", now)) return false;
+
+    coop_p2p::PlayerState p1{};
+    p1.pos = {100.0f, 200.0f, 15.0f};
+    p1.vel = {3.0f, 0.0f, 0.0f};
+    p1.heading = 4.7124f;
+    p1.moveBlend = 2.0f;
+    p1.animState = coop_p2p::AnimState::Run;
+    p1.flags = coop_p2p::PlayerFlags::kIsRunning;
+
+    coop_p2p::AnimState prevGhostAnim = coop_p2p::AnimState::Idle;
+    bool sawGhostRunTransition = false;
+
+    for (int i = 0; i < 25; ++i) {
+        now += 33;
+        p1.pos.x += 3.0f * 0.033f;
+        host.Poll(now, p1, 30);
+
+        coop_p2p::PlayerState p1Net{};
+        const bool hasNet = ghost.SampleRemotePeer(0, now, p1Net);
+        coop_p2p::PlayerState gs = hasNet ? p1Net : p1;
+        gs.pos.x += 2.2f;
+        if (ghost.IsConnected() && gs.animState != prevGhostAnim) {
+            coop_p2p::AnimTransitionEvent gev{};
+            gev.fromState = prevGhostAnim;
+            gev.toState = gs.animState;
+            gev.animFlags = gs.flags;
+            gev.heading = gs.heading;
+            gev.moveBlend = gs.moveBlend;
+            gev.pos = gs.pos;
+            ghost.SendAnimTransition(now, gev);
+            prevGhostAnim = gs.animState;
+        }
+        ghost.Poll(now, gs, 30);
+        for (const auto& rx : host.ConsumeAnimTransitions()) {
+            if (rx.slot == 1 && rx.toState == coop_p2p::AnimState::Run) sawGhostRunTransition = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+
+    coop_p2p::PlayerState obsGhost{};
+    if (!host.SampleRemotePeer(1, now, obsGhost)) return false;
+    const float expectedX = p1.pos.x + 2.2f - 3.0f * 0.09f; // ~2x 45ms pipeline
+    const float err = std::fabs(obsGhost.pos.x - expectedX);
+    if (!sawGhostRunTransition || err > 0.6f) {
+        std::fprintf(stderr, "Ghost mirror test failed: transition=%d err=%.3fm\n", sawGhostRunTransition ? 1 : 0, err);
+        return false;
+    }
+    ghost.Stop();
+    host.Stop();
+    std::printf("  [PASS] Ghost Player real-UDP mirror positioning & animation sync (err=%.3fm)\n", err);
+    return true;
+}
+
 bool test_host_invite_parse() {
     const std::string inv = coop_p2p::FormatInvite("192.168.1.42", 7788, 0x1234ABCDu);
     if (inv != "GTAVI-P2P://192.168.1.42:7788/ABCD") return false;
@@ -746,6 +805,10 @@ int main() {
     }
     if (!test_tailscale_ip_and_peer_discovery()) {
         std::fprintf(stderr, "FAIL: test_tailscale_ip_and_peer_discovery\n");
+        return 1;
+    }
+    if (!test_ghost_player_mirror_loopback()) {
+        std::fprintf(stderr, "FAIL: test_ghost_player_mirror_loopback\n");
         return 1;
     }
     if (!test_host_invite_parse()) {

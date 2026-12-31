@@ -4175,6 +4175,11 @@ void run(void*) {
     std::uint64_t p2pLocalLandUntilMs = 0;
     coop_p2p::AnimState p2pPrevLocalAnimState = coop_p2p::AnimState::Idle;
     std::uint32_t p2pPrevLocalInteraction = 0;
+    // Solo-testing Ghost Player (connects over real loopback UDP to test positioning & animation sync)
+    coop_p2p::Session p2pGhostSession;
+    bool p2pGhostActive = false;
+    coop_p2p::AnimState p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
+    std::uint32_t p2pGhostPrevInteraction = 0;
     std::uint64_t p2pLastShotSentMs = 0;
     std::uint32_t p2pAppliedWeather = 0;
     const auto start_p2p_host_with_server = [&](std::uint16_t port, const std::string& name, std::uint64_t now, std::string& outErr) -> bool {
@@ -5122,6 +5127,7 @@ void run(void*) {
                     }
                 }
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
+                view.p2pGhostActive = p2pGhostActive && p2pGhostSession.IsActive();
                 if (view.p2pLanScanning) {
                     for (const auto& h : p2pSession.DiscoveredHosts()) {
                         view.p2pDiscovered.push_back({
@@ -5406,6 +5412,10 @@ void run(void*) {
                         break;
                     }
                     case coop_menu::Operation::P2PDisconnect: {
+                        if (p2pGhostActive) {
+                            p2pGhostSession.Stop();
+                            p2pGhostActive = false;
+                        }
                         p2pSession.Stop();
                         p2pServer.Stop();
                         p2pHostedPort = 0;
@@ -5414,6 +5424,38 @@ void run(void*) {
                         }
                         api->log("story_probe: P2P session & server stopped");
                         set_status("P2P disconnected");
+                        break;
+                    }
+                    case coop_menu::Operation::P2PToggleGhost: {
+                        if (p2pGhostActive) {
+                            p2pGhostSession.Stop();
+                            p2pGhostActive = false;
+                            api->log("story_probe: Ghost Player (Test) stopped");
+                            set_status("Ghost Player stopped");
+                        } else {
+                            if (!p2pSession.IsActive()) {
+                                if (p2pLanScanning) { p2pSession.StopLanScan(); p2pLanScanning = false; }
+                                p2pConfig = load_p2p_config(coopIni);
+                                std::string err;
+                                if (!start_p2p_host_with_server(p2pConfig.port, p2pConfig.playerName, tNow, err)) {
+                                    set_status(err.c_str());
+                                    break;
+                                }
+                                coopCam.selected = false;
+                            }
+                            if (p2pSession.IsHost()) {
+                                const std::uint16_t port = p2pHostedPort ? p2pHostedPort : p2pConfig.port;
+                                if (p2pGhostSession.StartClient("127.0.0.1", port, "GhostTest", tNow)) {
+                                    p2pGhostActive = true;
+                                    p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
+                                    p2pGhostPrevInteraction = 0;
+                                    api->log(("story_probe: Ghost Player (Test) connected over real loopback UDP to 127.0.0.1:" + std::to_string(port)).c_str());
+                                    set_status("Ghost Player active (mirroring your position & animations 2.2m away)");
+                                } else {
+                                    set_status(p2pGhostSession.LastError().c_str());
+                                }
+                            }
+                        }
                         break;
                     }
                     case coop_menu::Operation::P2PTeleportToHost: {
@@ -6615,6 +6657,37 @@ void run(void*) {
 
             p2pLastLocalState = localState;
             p2pSession.Poll(tNow, localState, p2pConfig.tickHz);
+
+            // Tick solo-test Ghost Player over real loopback UDP (mirrors P1 at +2.2m East).
+            if (p2pGhostActive && p2pGhostSession.IsActive()) {
+                coop_p2p::PlayerState p1Net{};
+                const bool hasNetP1 = p2pGhostSession.SampleRemotePeer(0, tNow, p1Net);
+                coop_p2p::PlayerState ghostState = hasNetP1 ? p1Net : localState;
+                ghostState.pos.x += 2.2f;
+                if (ghostState.flags & coop_p2p::PlayerFlags::kInVehicle) {
+                    // Keep ghost on foot beside the vehicle during solo vehicle tests unless seated.
+                    ghostState.flags &= ~(coop_p2p::PlayerFlags::kInVehicle | coop_p2p::PlayerFlags::kIsDriver);
+                    ghostState.animState = coop_p2p::AnimState::Idle;
+                }
+                if (p2pGhostSession.IsConnected() &&
+                    (ghostState.animState != p2pGhostPrevAnim ||
+                     ghostState.interactionHash != p2pGhostPrevInteraction)) {
+                    coop_p2p::AnimTransitionEvent gev{};
+                    gev.fromState = p2pGhostPrevAnim;
+                    gev.toState = ghostState.animState;
+                    gev.animFlags = ghostState.flags;
+                    gev.interactionHash = ghostState.interactionHash;
+                    gev.weaponHash = ghostState.weaponHash;
+                    gev.heading = ghostState.heading;
+                    gev.moveBlend = ghostState.moveBlend;
+                    gev.playbackRate = ghostState.playbackRate;
+                    gev.pos = ghostState.pos;
+                    p2pGhostSession.SendAnimTransition(tNow, gev);
+                    p2pGhostPrevAnim = ghostState.animState;
+                    p2pGhostPrevInteraction = ghostState.interactionHash;
+                }
+                p2pGhostSession.Poll(tNow, ghostState, p2pConfig.tickHz);
+            }
 
             if (p2pSession.IsHost() && p2pConfig.syncWorld) {
                 coop_p2p::WorldState ws{};
