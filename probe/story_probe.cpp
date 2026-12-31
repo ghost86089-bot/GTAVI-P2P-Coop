@@ -6522,12 +6522,13 @@ void run(void*) {
             const bool localClimbing = (hasIsClimbing && A::IS_PED_CLIMBING(player)) ||
                                        (hasIsVaulting && A::IS_PED_VAULTING(player));
             if (localClimbing) localState.flags |= coop_p2p::PlayerFlags::kIsClimbing;
-            const bool localInteracting = hasItemInteractRun && A::IS_PED_RUNNING_TASK_ITEM_INTERACTION(player, true);
+            const bool localInteractingRaw = hasItemInteractRun && A::IS_PED_RUNNING_TASK_ITEM_INTERACTION(player, true);
+            if (localInteractingRaw && hasItemInteractGet) {
+                localState.interactionHash = A::GET_ITEM_INTERACTION_STATE(player);
+            }
+            const bool localInteracting = localInteractingRaw && (localState.interactionHash != 0);
             if (localInteracting) {
                 localState.flags |= coop_p2p::PlayerFlags::kIsInteracting;
-                if (hasItemInteractGet) {
-                    localState.interactionHash = A::GET_ITEM_INTERACTION_STATE(player);
-                }
             }
             if (p2pPrevLocalFalling && !localFalling && !localDead && !localRagdoll) {
                 p2pLocalLandUntilMs = tNow + 250;
@@ -7763,8 +7764,8 @@ void run(void*) {
                                                            rs.animState == coop_p2p::AnimState::Interact;
                             const bool stateChanged = hasReliableTransition || (rs.animState != c.lastRemoteAnimState);
 
-                            if (dist > 4.5f) {
-                                // Large desync or teleport (> 4.5 m): snap cleanly without sliding.
+                            if (dist > 8.0f) {
+                                // Only teleport on true warps/respawns (> 8.0 m); normal walk/run/sprint never teleports!
                                 teleport_ped_safe_exact(c.actor, targetPos, hasCoordsNoOff);
                                 if (hasHeading) A::SET_ENTITY_HEADING(c.actor, headingRad);
                                 if (hasSetEntityVel && finite(targetVel)) A::SET_ENTITY_VELOCITY(c.actor, targetVel);
@@ -7800,7 +7801,6 @@ void run(void*) {
                                     c.lastRemoteDuckMs = tNow;
                                     A::TASK_DUCK(c.actor, 1200);
                                 } else if (!remoteCrouching && c.prevRemoteCrouching && !airborne) {
-                                    // Immediately end crouch animation when remote player stands up.
                                     if (hasStand) A::TASK_STAND_STILL(c.actor, 150);
                                     else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, false, false);
                                     c.remoteLocomotionActive = false;
@@ -7814,8 +7814,8 @@ void run(void*) {
                                     c.lastRemoteInteraction = 0;
                                 }
 
-                                // 4. Locomotion & Idle state machine (straight-line velocity-scaled target prevents
-                                // indoor navmesh detours and overshoot when stopping!)
+                                // 4. Locomotion & Idle state machine using verified GTA VI TASK_GO_TO_COORD_ANY_MEANS
+                                // (same native proven on local clones — TASK_GO_STRAIGHT_TO_COORD with timeout=0 does not move!)
                                 const float vLen = std::hypot(targetVel.x, targetVel.y);
                                 float syncPace = 0.0f;
                                 if (remoteSprinting) {
@@ -7823,19 +7823,20 @@ void run(void*) {
                                 } else if (remoteRunning) {
                                     syncPace = std::clamp(rs.moveBlend > 1.5f ? rs.moveBlend : 2.1f, 1.8f, 2.5f);
                                 } else if (remoteWalking) {
-                                    syncPace = std::clamp(rs.moveBlend > 0.4f ? rs.moveBlend : 1.0f, 0.7f, 1.4f);
+                                    syncPace = std::clamp(rs.moveBlend > 0.4f ? rs.moveBlend : 1.0f, 0.75f, 1.45f);
                                 } else if (rs.moveBlend > 0.15f && rs.animState != coop_p2p::AnimState::Idle) {
-                                    syncPace = std::clamp(rs.moveBlend, 0.6f, 3.0f);
+                                    syncPace = std::clamp(rs.moveBlend, 0.75f, 3.0f);
                                 }
 
                                 const bool remoteExplicitIdle = (rs.animState == coop_p2p::AnimState::Idle) && vLen < 0.22f;
                                 const bool moving = (!remoteExplicitIdle && (syncPace > 0.15f || vLen > 0.25f)) ||
-                                                    (horizDist > 0.55f);
+                                                    (horizDist > 0.85f);
                                 float taskPace = 0.0f;
                                 if (moving) {
-                                    taskPace = syncPace > 0.15f ? syncPace : (horizDist > 1.6f ? 2.4f : 1.15f);
-                                    if (horizDist > 1.8f) taskPace = std::max(taskPace, 2.8f);
-                                    taskPace = std::clamp(taskPace, 0.65f, 3.0f);
+                                    taskPace = syncPace > 0.15f ? syncPace : (horizDist > 2.2f ? 2.8f : 1.35f);
+                                    if (horizDist > 2.0f) taskPace = std::max(taskPace, 3.0f);
+                                    else if (horizDist > 1.2f) taskPace = std::max(taskPace, 2.2f);
+                                    taskPace = std::clamp(taskPace, 0.75f, 3.0f);
                                 }
 
                                 if (airborne) {
@@ -7851,7 +7852,7 @@ void run(void*) {
                                     const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
                                     Vec3 dest = targetPos;
                                     if (vLen > 0.25f) {
-                                        const float look = std::clamp(vLen * 0.45f, 0.6f, 1.8f);
+                                        const float look = std::clamp(vLen * 0.5f, 1.0f, 3.0f);
                                         dest.x += (targetVel.x / vLen) * look;
                                         dest.y += (targetVel.y / vLen) * look;
                                     }
@@ -7871,40 +7872,37 @@ void run(void*) {
                                         c.remoteLocomotionActive = true;
                                     }
                                     if (hasHeading && absHdgErr > 0.40f) A::SET_ENTITY_HEADING(c.actor, headingRad);
-                                } else if (moving) {
-                                    // Velocity-scaled short lookahead (0.7m..2.2m) + TASK_GO_STRAIGHT_TO_COORD so
-                                    // remote players mirror exact direction even inside interiors without navmesh detours.
+                                } else if (moving && hasWalkTask) {
+                                    // Blend position-error steering + remote velocity into a 4.5m projected target
+                                    // for TASK_GO_TO_COORD_ANY_MEANS (matches proven GTA VI local clone locomotion).
+                                    float steerX = dx * 1.4f + targetVel.x * 0.85f;
+                                    float steerY = dy * 1.4f + targetVel.y * 0.85f;
+                                    const float steerLen = std::hypot(steerX, steerY);
                                     Vec3 dest = targetPos;
                                     float moveDirHdg = headingRad;
-                                    if (vLen > 0.25f) {
-                                        const float ux = targetVel.x / vLen;
-                                        const float uy = targetVel.y / vLen;
-                                        const float lookahead = std::clamp(vLen * 0.40f, 0.7f, 2.2f);
-                                        dest.x = targetPos.x + ux * lookahead;
-                                        dest.y = targetPos.y + uy * lookahead;
+                                    if (steerLen > 0.10f) {
+                                        const float ux = steerX / steerLen;
+                                        const float uy = steerY / steerLen;
+                                        // Use 4.5m projection while actively moving so GTA VI plays full walk/run/sprint
+                                        // cycles continuously; when stopping to close residual gap, walk directly to targetPos.
+                                        const float projDist = remoteExplicitIdle ? std::min(horizDist, 4.5f) : 4.5f;
+                                        dest.x = cpos.x + ux * projDist;
+                                        dest.y = cpos.y + uy * projDist;
+                                        dest.z = targetPos.z;
                                         moveDirHdg = coop_p2p::NormalizeHeadingRad(std::atan2(-ux, uy));
-                                    } else if (horizDist > 0.25f) {
-                                        moveDirHdg = coop_p2p::NormalizeHeadingRad(std::atan2(-dx / horizDist, dy / horizDist));
                                     }
 
                                     const float turnDelta = c.lastRemoteTaskHdgRad >= 0.0f
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
-                                    const bool destShifted = dist_sq(dest, c.lastRemoteTaskDest) > 0.40f * 0.40f;
                                     const bool needWalkRefresh = stateChanged || !c.remoteLocomotionActive || c.prevRemoteAiming ||
                                         turnDelta > 0.22f ||
-                                        std::fabs(taskPace - c.lastRemoteTaskPace) > 0.30f ||
-                                        ((tNow - c.lastRemoteTaskMs >= 260) && destShifted);
+                                        (tNow - c.lastRemoteTaskMs >= 50 && (turnDelta > 0.10f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.25f)) ||
+                                        (tNow - c.lastRemoteTaskMs >= 300);
 
                                     if (needWalkRefresh) {
-                                        if (hasStraightWalkTask) {
-                                            A::TASK_GO_STRAIGHT_TO_COORD(
-                                                c.actor, dest.x, dest.y, dest.z,
-                                                taskPace, 0, -1, 0, headingRad, 0.35f, 0);
-                                        } else if (hasWalkTask) {
-                                            A::TASK_GO_TO_COORD_ANY_MEANS(
-                                                c.actor, dest, taskPace, Ref{}, false, 0, 0.0f);
-                                        }
+                                        A::TASK_GO_TO_COORD_ANY_MEANS(
+                                            c.actor, dest, taskPace, Ref{}, false, 0, 0.0f);
                                         c.lastRemoteTaskMs = tNow;
                                         c.lastRemoteTaskHdgRad = moveDirHdg;
                                         c.lastRemoteTaskPace = taskPace;
@@ -7914,38 +7912,16 @@ void run(void*) {
 
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
                                     if (hasMoveRate) {
-                                        // Subtle playback-speed correction (0.90..1.18x) to close timing drift naturally.
-                                        const float catchupBoost = horizDist > 0.55f ? std::min(0.18f, (horizDist - 0.55f) * 0.12f) : 0.0f;
-                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.90f, 1.18f));
+                                        const float catchupBoost = horizDist > 0.8f ? std::min(0.25f, (horizDist - 0.8f) * 0.12f) : 0.0f;
+                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.90f, 1.25f));
                                     }
-                                    if (hasHeading && absHdgErr > 0.70f) {
+                                    if (hasHeading && absHdgErr > 0.85f) {
                                         const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.35f);
                                         A::SET_ENTITY_HEADING(c.actor, stepHdg);
                                     }
-
-                                    if (hasSetEntityVel && horizDist > 0.35f) {
-                                        float vx = targetVel.x + dx * 2.2f;
-                                        float vy = targetVel.y + dy * 2.2f;
-                                        const float horiz = std::hypot(vx, vy);
-                                        if (horiz > 8.5f) {
-                                            const float scale = 8.5f / horiz;
-                                            vx *= scale;
-                                            vy *= scale;
-                                        }
-                                        Vec3 curVel{};
-                                        if (hasEntityVelocity) {
-                                            const Vec3 cv = shvi::invoke<Vec3>(kGetEntityVelocity, c.actor.lo, c.actor.hi);
-                                            if (dispatched() && finite(cv)) curVel = cv;
-                                        }
-                                        float vz = curVel.z;
-                                        if (std::fabs(dz) > 0.9f) {
-                                            vz = std::clamp(targetVel.z + dz * 2.5f, -10.0f, 10.0f);
-                                        }
-                                        A::SET_ENTITY_VELOCITY(c.actor, Vec3{vx, vy, vz});
-                                    }
                                 } else {
-                                    // Idle: issue TASK_STAND_STILL ONCE on transition from moving/aiming so natural
-                                    // idle animations play smoothly without ever freezing or resetting every packet.
+                                    // Idle: immediately cancel any active 4.5m walk task ONCE on transition so
+                                    // the character stops cleanly on the spot with zero overshoot!
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, 0.0f);
                                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                                     if (c.remoteLocomotionActive || c.prevRemoteAiming ||
@@ -7957,7 +7933,7 @@ void run(void*) {
                                         c.lastRemoteTaskPace = 0.0f;
                                         c.lastRemoteTaskMs = tNow;
                                     }
-                                    if (absHdgErr > 0.30f) {
+                                    if (absHdgErr > 0.25f) {
                                         if (hasAchieveHdg && absHdgErr < 1.2f && (tNow - c.lastRemoteTaskMs >= 260)) {
                                             A::TASK_ACHIEVE_HEADING(c.actor, headingRad, 300);
                                             c.lastRemoteTaskMs = tNow;
