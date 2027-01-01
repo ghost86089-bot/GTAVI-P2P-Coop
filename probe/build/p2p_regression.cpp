@@ -227,8 +227,8 @@ bool test_two_player_positioning_and_animations() {
             if (obsHost.animState == coop_p2p::AnimState::Walk) sawWalk = true;
             if (obsHost.animState == coop_p2p::AnimState::Run) sawRun = true;
             if (obsHost.animState == coop_p2p::AnimState::Sprint) sawSprint = true;
-            // Expected position ~45ms ago along velocity.
-            const coop_p2p::Vec3f expected{stHost.pos.x - speed * 0.045f, stHost.pos.y, stHost.pos.z};
+            // Expected position ~16ms ago along velocity.
+            const coop_p2p::Vec3f expected{stHost.pos.x - speed * 0.016f, stHost.pos.y, stHost.pos.z};
             maxHostMoveErr = std::max(maxHostMoveErr, dist3(obsHost.pos, expected));
         }
     }
@@ -276,9 +276,9 @@ bool test_two_player_positioning_and_animations() {
             if (obsGuest.animState == coop_p2p::AnimState::Fall) sawFall = true;
             if (obsGuest.animState == coop_p2p::AnimState::Land) sawLand = true;
             const coop_p2p::Vec3f expected{
-                stGuest.pos.x - stGuest.vel.x * 0.045f,
-                stGuest.pos.y - stGuest.vel.y * 0.045f,
-                stGuest.pos.z - stGuest.vel.z * 0.045f
+                stGuest.pos.x - stGuest.vel.x * 0.016f,
+                stGuest.pos.y - stGuest.vel.y * 0.016f,
+                stGuest.pos.z - stGuest.vel.z * 0.016f
             };
             maxGuestMoveErr = std::max(maxGuestMoveErr, dist3(obsGuest.pos, expected));
         }

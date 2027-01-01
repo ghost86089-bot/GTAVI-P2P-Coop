@@ -19,7 +19,7 @@ inline constexpr std::uint64_t kPeerTimeoutMs = 20000;
 inline constexpr std::uint64_t kHeartbeatIntervalMs = 1000;
 inline constexpr std::uint64_t kWorldSyncIntervalMs = 2000;
 inline constexpr std::uint64_t kJoinRetryIntervalMs = 1000;
-inline constexpr int kDefaultTickHz = 30;
+inline constexpr int kDefaultTickHz = 60;
 inline constexpr std::size_t kMaxNameLen = 23;
 
 enum class Mode : std::uint8_t {
@@ -220,7 +220,7 @@ struct DiscoveredHost {
 class PeerInterpolator {
 public:
     static constexpr std::size_t kMaxSnapshots = 16;
-    static constexpr std::uint64_t kDefaultInterpDelayMs = 28;
+    static constexpr std::uint64_t kDefaultInterpDelayMs = 16;
 
     void Reset();
     void SetInterpDelayMs(std::uint64_t delayMs);

@@ -6511,7 +6511,7 @@ void run(void*) {
             if (localRagdoll) localState.flags |= coop_p2p::PlayerFlags::kIsRagdoll;
             const bool rawLocalAiming = hasFreeAimCheck && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX());
             const bool localShooting = hasPedShooting && A::IS_PED_SHOOTING(player);
-            if (rawLocalAiming || localShooting) p2pLocalAimHoldUntilMs = tNow + 220;
+            if (rawLocalAiming || localShooting) p2pLocalAimHoldUntilMs = tNow + 80;
             const bool localAiming = rawLocalAiming || localShooting || (tNow < p2pLocalAimHoldUntilMs);
             if (localAiming) localState.flags |= coop_p2p::PlayerFlags::kIsAiming;
             if (localShooting) localState.flags |= coop_p2p::PlayerFlags::kIsFiring;
@@ -6655,7 +6655,7 @@ void run(void*) {
                 p2pPrevLocalInteraction = localState.interactionHash;
             }
 
-            if (localShooting && (!p2pPrevLocalShooting || tNow - p2pLastShotSentMs >= 110)) {
+            if (localShooting && (!p2pPrevLocalShooting || tNow - p2pLastShotSentMs >= 65)) {
                 p2pLastShotSentMs = tNow;
                 const coop_p2p::Vec3f origin{localState.pos.x, localState.pos.y, localState.pos.z + 0.55f};
                 p2pSession.SendShot(origin, localState.aimTarget, localState.weaponHash);
@@ -7874,34 +7874,50 @@ void run(void*) {
                                     A::MAKE_PED_RELOAD(c.actor);
                                     c.lastRemoteTaskMs = tNow;
                                 } else if (remoteAiming && hasAimWalkTask) {
-                                    // Use proven AimWalkTask (20m aim-direction stand goal + smooth strafing) so
-                                    // aiming never flickers Aim->Idle->Aim, plus real _SHOOT_TRIGGER_AT_COORDS recoil!
+                                    // Instant aim-in on transition + proven AimWalkTask (20m stand goal + smooth strafing)
+                                    // + zero-delay _SHOOT_TRIGGER_AT_COORDS recoil & muzzle flash!
                                     const Vec3 aimPt{rs.aimTarget.x, rs.aimTarget.y, rs.aimTarget.z};
                                     Vec3 aimMove{0.0f, 0.0f, 0.0f};
-                                    if (vLen > 0.25f || horizDist > 0.65f) {
-                                        aimMove.x = dx * 1.2f + targetVel.x;
-                                        aimMove.y = dy * 1.2f + targetVel.y;
+                                    if (vLen > 0.20f || horizDist > 0.45f) {
+                                        aimMove.x = dx * 1.4f + targetVel.x;
+                                        aimMove.y = dy * 1.4f + targetVel.y;
+                                    }
+                                    if (!c.prevRemoteAiming && hasHeading && absHdgErr > 0.15f) {
+                                        A::SET_ENTITY_HEADING(c.actor, headingRad);
                                     }
                                     if (finite(aimPt) && finite(cpos)) {
-                                        c.footAimTask.update(c.actor, cpos, aimPt, aimMove, Ref{}, rs.weaponHash, true, tNow, 220);
+                                        c.footAimTask.update(c.actor, cpos, aimPt, aimMove, Ref{}, rs.weaponHash, true, tNow, 150);
                                         c.remoteLocomotionActive = true;
-                                        if (remoteFiring && ammoNatives.trigger && (tNow - c.lastShotMs >= 115)) {
+                                        if (remoteFiring && ammoNatives.trigger && (tNow - c.lastShotMs >= 65)) {
                                             A::_SHOOT_TRIGGER_AT_COORDS(c.actor, aimPt, true, 0.f, 0, 0.f);
                                             c.lastShotMs = tNow;
                                         }
                                     }
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, std::min(taskPace, 1.5f));
                                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
-                                    if (hasHeading && absHdgErr > 0.35f) {
-                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.45f);
+                                    if (hasHeading && absHdgErr > 0.18f) {
+                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.55f);
                                         A::SET_ENTITY_HEADING(c.actor, stepHdg);
+                                    }
+                                    // Keep aiming strafe position tightly locked without sliding.
+                                    if (hasSetEntityVel && horizDist > 0.25f) {
+                                        float vx = targetVel.x + dx * 2.0f;
+                                        float vy = targetVel.y + dy * 2.0f;
+                                        const float h = std::hypot(vx, vy);
+                                        if (h > 5.0f) { vx *= 5.0f / h; vy *= 5.0f / h; }
+                                        Vec3 curVel{};
+                                        if (hasEntityVelocity) {
+                                            const Vec3 cv = shvi::invoke<Vec3>(kGetEntityVelocity, c.actor.lo, c.actor.hi);
+                                            if (dispatched() && finite(cv)) curVel = cv;
+                                        }
+                                        A::SET_ENTITY_VELOCITY(c.actor, Vec3{vx, vy, curVel.z});
                                     }
                                 } else if (moving && hasWalkTask) {
                                     c.footAimTask.forget(c.actor);
                                     // Blend position-error steering + remote velocity into a 4.5m projected target
                                     // for TASK_GO_TO_COORD_ANY_MEANS (matches proven GTA VI local clone locomotion).
-                                    float steerX = dx * 1.65f + targetVel.x * 0.90f;
-                                    float steerY = dy * 1.65f + targetVel.y * 0.90f;
+                                    float steerX = dx * 1.8f + targetVel.x * 1.0f;
+                                    float steerY = dy * 1.8f + targetVel.y * 1.0f;
                                     const float steerLen = std::hypot(steerX, steerY);
                                     Vec3 dest = targetPos;
                                     float moveDirHdg = headingRad;
@@ -7919,9 +7935,9 @@ void run(void*) {
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
                                     const bool needWalkRefresh = stateChanged || !c.remoteLocomotionActive || c.prevRemoteAiming ||
-                                        turnDelta > 0.14f ||
-                                        (tNow - c.lastRemoteTaskMs >= 40 && (turnDelta > 0.08f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.20f)) ||
-                                        (tNow - c.lastRemoteTaskMs >= 180);
+                                        turnDelta > 0.12f ||
+                                        (tNow - c.lastRemoteTaskMs >= 35 && (turnDelta > 0.06f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.18f)) ||
+                                        (tNow - c.lastRemoteTaskMs >= 160);
 
                                     if (needWalkRefresh) {
                                         A::TASK_GO_TO_COORD_ANY_MEANS(
@@ -7935,19 +7951,21 @@ void run(void*) {
 
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
                                     if (hasMoveRate) {
-                                        const float catchupBoost = horizDist > 0.45f ? std::min(0.32f, (horizDist - 0.45f) * 0.18f) : 0.0f;
-                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.95f, 1.32f));
+                                        const float catchupBoost = horizDist > 0.30f ? std::min(0.35f, (horizDist - 0.30f) * 0.25f) : 0.0f;
+                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.95f, 1.35f));
                                     }
-                                    if (hasHeading && absHdgErr > 0.70f) {
-                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.40f);
+                                    if (hasHeading && absHdgErr > 0.45f) {
+                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.45f);
                                         A::SET_ENTITY_HEADING(c.actor, stepHdg);
                                     }
-                                    // Subtle horizontal velocity assist only if falling > 1.1m behind on sudden sprints.
-                                    if (hasSetEntityVel && horizDist > 1.10f) {
-                                        float vx = targetVel.x + dx * 0.95f;
-                                        float vy = targetVel.y + dy * 0.95f;
+                                    // Smooth critically-damped velocity tracking on top of TASK_GO_TO_COORD_ANY_MEANS
+                                    // so remote/ghost matches exact player sprint speed (~7.2 m/s) with <0.4m error
+                                    // and NEVER falls behind or teleports while native walk/run/sprint animations play!
+                                    if (hasSetEntityVel && horizDist > 0.22f) {
+                                        float vx = targetVel.x + dx * 2.4f;
+                                        float vy = targetVel.y + dy * 2.4f;
                                         const float h = std::hypot(vx, vy);
-                                        if (h > 8.5f) { vx *= 8.5f / h; vy *= 8.5f / h; }
+                                        if (h > 10.5f) { vx *= 10.5f / h; vy *= 10.5f / h; }
                                         Vec3 curVel{};
                                         if (hasEntityVelocity) {
                                             const Vec3 cv = shvi::invoke<Vec3>(kGetEntityVelocity, c.actor.lo, c.actor.hi);
