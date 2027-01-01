@@ -6543,21 +6543,26 @@ void run(void*) {
 
             const float localSpeed = hasEntitySpeed ? A::GET_ENTITY_SPEED(player)
                                                     : std::hypot(localState.vel.x, localState.vel.y);
-            const bool localSprinting = (hasIsSprinting && A::IS_PED_SPRINTING(player)) || localSpeed > 4.2f;
-            const bool localRunning = !localSprinting && ((hasIsRunning && A::IS_PED_RUNNING(player)) || localSpeed > 2.2f);
-            const bool localWalking = !localSprinting && !localRunning &&
-                                      ((hasIsWalking && A::IS_PED_WALKING(player)) || localSpeed > 0.25f);
-            if (localSprinting) localState.flags |= coop_p2p::PlayerFlags::kIsSprinting;
-            else if (localRunning) localState.flags |= coop_p2p::PlayerFlags::kIsRunning;
-            else if (localWalking) localState.flags |= coop_p2p::PlayerFlags::kIsWalking;
-
             if (hasGetMoveBlend) {
                 const float mb = A::GET_PED_DESIRED_MOVE_BLEND_RATIO(player);
                 if (dispatched() && std::isfinite(mb)) localState.moveBlend = std::clamp(mb, 0.0f, 3.0f);
             }
             if (localState.moveBlend < 0.05f && localSpeed > 0.25f) {
-                localState.moveBlend = localSprinting ? 3.0f : (localRunning ? 2.1f : std::clamp(localSpeed / 1.8f, 0.6f, 1.5f));
+                localState.moveBlend = std::clamp(localSpeed / 2.2f, 0.6f, 3.0f);
             }
+            // Derive Walk/Run/Sprint cleanly from GTA VI's actual moveBlend ratio so states never oscillate mid-stride.
+            const bool localSprinting = (localState.moveBlend >= 2.55f) ||
+                                        (hasIsSprinting && A::IS_PED_SPRINTING(player) && localSpeed > 4.5f);
+            const bool localRunning = !localSprinting &&
+                                      ((localState.moveBlend >= 1.45f) ||
+                                       (hasIsRunning && A::IS_PED_RUNNING(player) && localSpeed > 2.4f));
+            const bool localWalking = !localSprinting && !localRunning &&
+                                      ((localState.moveBlend >= 0.18f) ||
+                                       (hasIsWalking && A::IS_PED_WALKING(player)) ||
+                                       localSpeed > 0.25f);
+            if (localSprinting) localState.flags |= coop_p2p::PlayerFlags::kIsSprinting;
+            else if (localRunning) localState.flags |= coop_p2p::PlayerFlags::kIsRunning;
+            else if (localWalking) localState.flags |= coop_p2p::PlayerFlags::kIsWalking;
 
             // Resolve persistent character hash via _GET_PERSCHAR_INDEX_FROM_PED_INDEX first, then fallback to protagonist model hash.
             std::uint32_t resolvedCharHash = 0;
@@ -7834,29 +7839,36 @@ void run(void*) {
                                     c.lastRemoteInteraction = 0;
                                 }
 
-                                // 4. Locomotion & Idle state machine using verified GTA VI TASK_GO_TO_COORD_ANY_MEANS
-                                // (same native proven on local clones — TASK_GO_STRAIGHT_TO_COORD with timeout=0 does not move!)
+                                // 4. Exact GTA VI locomotion blend sync: feed P1's real GET_PED_DESIRED_MOVE_BLEND_RATIO
+                                // directly into SET_PED_DESIRED_MOVE_BLEND_RATIO + TASK_GO_TO_COORD_ANY_MEANS,
+                                // WITHOUT restarting the task on Walk<->Run<->Sprint or sliding via SET_ENTITY_VELOCITY!
                                 const float vLen = std::hypot(targetVel.x, targetVel.y);
                                 float syncPace = 0.0f;
-                                if (remoteSprinting) {
+                                if (rs.animState != coop_p2p::AnimState::Idle && rs.moveBlend > 0.12f) {
+                                    syncPace = std::clamp(rs.moveBlend, 0.45f, 3.0f);
+                                } else if (remoteSprinting) {
                                     syncPace = 3.0f;
                                 } else if (remoteRunning) {
-                                    syncPace = std::clamp(rs.moveBlend > 1.5f ? rs.moveBlend : 2.1f, 1.8f, 2.5f);
+                                    syncPace = 2.0f;
                                 } else if (remoteWalking) {
-                                    syncPace = std::clamp(rs.moveBlend > 0.4f ? rs.moveBlend : 1.0f, 0.75f, 1.45f);
-                                } else if (rs.moveBlend > 0.15f && rs.animState != coop_p2p::AnimState::Idle) {
-                                    syncPace = std::clamp(rs.moveBlend, 0.75f, 3.0f);
+                                    syncPace = 1.0f;
                                 }
 
                                 const bool remoteExplicitIdle = (rs.animState == coop_p2p::AnimState::Idle) && vLen < 0.22f;
-                                const bool moving = (!remoteExplicitIdle && (syncPace > 0.15f || vLen > 0.25f)) ||
-                                                    (horizDist > 0.85f);
+                                const bool moving = (!remoteExplicitIdle && (syncPace > 0.12f || vLen > 0.22f)) ||
+                                                    (horizDist > 0.75f);
                                 float taskPace = 0.0f;
                                 if (moving) {
-                                    taskPace = syncPace > 0.15f ? syncPace : (horizDist > 2.2f ? 2.8f : 1.35f);
-                                    if (horizDist > 2.0f) taskPace = std::max(taskPace, 3.0f);
-                                    else if (horizDist > 1.2f) taskPace = std::max(taskPace, 2.2f);
-                                    taskPace = std::clamp(taskPace, 0.75f, 3.0f);
+                                    taskPace = syncPace > 0.12f ? syncPace : (horizDist > 2.0f ? 2.5f : 1.1f);
+                                    // Smoothly blend pace (matching GTA VI local clone paceAlpha) so walk<->run<->sprint
+                                    // transitions are silky smooth and match P1's real locomotion animation.
+                                    const float paceAlpha = 1.0f - std::exp(-(taskPace > c.smoothedPace ? 14.0f : 18.0f) * dt);
+                                    c.smoothedPace = c.remoteLocomotionActive
+                                        ? (c.smoothedPace + (taskPace - c.smoothedPace) * paceAlpha)
+                                        : taskPace;
+                                    taskPace = std::clamp(c.smoothedPace, 0.45f, 3.0f);
+                                } else {
+                                    c.smoothedPace = 0.0f;
                                 }
 
                                 if (airborne) {
@@ -7914,10 +7926,12 @@ void run(void*) {
                                     }
                                 } else if (moving && hasWalkTask) {
                                     c.footAimTask.forget(c.actor);
-                                    // Blend position-error steering + remote velocity into a 4.5m projected target
-                                    // for TASK_GO_TO_COORD_ANY_MEANS (matches proven GTA VI local clone locomotion).
-                                    float steerX = dx * 1.8f + targetVel.x * 1.0f;
-                                    float steerY = dy * 1.8f + targetVel.y * 1.0f;
+                                    // Pure native GTA VI locomotion (identical to proven local clones):
+                                    // project 4.5m along blended velocity + position steering, NEVER restart the task
+                                    // for Walk<->Run<->Sprint changes (SET_PED_DESIRED_MOVE_BLEND_RATIO handles that
+                                    // seamlessly!), and NEVER call SET_ENTITY_VELOCITY so feet stay 100% planted!
+                                    float steerX = dx * 1.15f + targetVel.x * 1.10f;
+                                    float steerY = dy * 1.15f + targetVel.y * 1.10f;
                                     const float steerLen = std::hypot(steerX, steerY);
                                     Vec3 dest = targetPos;
                                     float moveDirHdg = headingRad;
@@ -7934,10 +7948,10 @@ void run(void*) {
                                     const float turnDelta = c.lastRemoteTaskHdgRad >= 0.0f
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
-                                    const bool needWalkRefresh = stateChanged || !c.remoteLocomotionActive || c.prevRemoteAiming ||
-                                        turnDelta > 0.12f ||
-                                        (tNow - c.lastRemoteTaskMs >= 35 && (turnDelta > 0.06f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.18f)) ||
-                                        (tNow - c.lastRemoteTaskMs >= 160);
+                                    const bool needWalkRefresh = !c.remoteLocomotionActive || c.prevRemoteAiming ||
+                                        turnDelta > 0.24f ||
+                                        (tNow - c.lastRemoteTaskMs >= 50 && (turnDelta > 0.12f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.55f)) ||
+                                        (tNow - c.lastRemoteTaskMs >= 340);
 
                                     if (needWalkRefresh) {
                                         A::TASK_GO_TO_COORD_ANY_MEANS(
@@ -7950,28 +7964,12 @@ void run(void*) {
                                     }
 
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, taskPace);
+                                    if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, moveDirHdg);
                                     if (hasMoveRate) {
-                                        const float catchupBoost = horizDist > 0.30f ? std::min(0.35f, (horizDist - 0.30f) * 0.25f) : 0.0f;
-                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.95f, 1.35f));
-                                    }
-                                    if (hasHeading && absHdgErr > 0.45f) {
-                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.45f);
-                                        A::SET_ENTITY_HEADING(c.actor, stepHdg);
-                                    }
-                                    // Smooth critically-damped velocity tracking on top of TASK_GO_TO_COORD_ANY_MEANS
-                                    // so remote/ghost matches exact player sprint speed (~7.2 m/s) with <0.4m error
-                                    // and NEVER falls behind or teleports while native walk/run/sprint animations play!
-                                    if (hasSetEntityVel && horizDist > 0.22f) {
-                                        float vx = targetVel.x + dx * 2.4f;
-                                        float vy = targetVel.y + dy * 2.4f;
-                                        const float h = std::hypot(vx, vy);
-                                        if (h > 10.5f) { vx *= 10.5f / h; vy *= 10.5f / h; }
-                                        Vec3 curVel{};
-                                        if (hasEntityVelocity) {
-                                            const Vec3 cv = shvi::invoke<Vec3>(kGetEntityVelocity, c.actor.lo, c.actor.hi);
-                                            if (dispatched() && finite(cv)) curVel = cv;
-                                        }
-                                        A::SET_ENTITY_VELOCITY(c.actor, Vec3{vx, vy, curVel.z});
+                                        // Gentle playback-rate speed-up (up to 1.28x) closes sprint/turn gap naturally
+                                        // with authentic foot-planted animations and ZERO sliding!
+                                        const float catchupBoost = horizDist > 0.50f ? std::min(0.28f, (horizDist - 0.50f) * 0.15f) : 0.0f;
+                                        A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, std::clamp(rs.playbackRate + catchupBoost, 0.95f, 1.28f));
                                     }
                                 } else {
                                     // Idle: immediately cancel any active walk/aim task ONCE on transition so
