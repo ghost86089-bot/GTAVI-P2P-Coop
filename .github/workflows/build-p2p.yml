@@ -62,6 +62,7 @@ jobs:
           Copy-Item 'runtime/shvi/natives/1794606036.json' "$stage/shvi/natives/1794606036.json"
           Copy-Item 'runtime/shvi/coop.ini' "$stage/shvi/coop.ini"
           Copy-Item 'Install-GTAVI-P2P-Coop.cmd' "$stage/Install-GTAVI-P2P-Coop.cmd"
+          Copy-Item 'Update-GTAVI-P2P-Coop.cmd' "$stage/Update-GTAVI-P2P-Coop.cmd"
           Copy-Item 'scripts/install-p2p.ps1' "$stage/scripts/install-p2p.ps1"
           Copy-Item 'Configure-P2P.ps1' "$stage/Configure-P2P.ps1"
           Copy-Item 'Allow-P2P-Firewall.cmd' "$stage/Allow-P2P-Firewall.cmd"
@@ -87,6 +88,6 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag "dist/$env:ZIP_NAME" `
+          gh release create $tag "dist/$env:ZIP_NAME" "Update-GTAVI-P2P-Coop.cmd" `
             --title "GTAVI-P2P-Coop $tag" `
-            --notes "Universal 2-4 Player Multiplayer Co-op mod for GTA VI Story Mode (includes ScriptHook VI core + NativeDB + dedicated Radmin/LAN UDP server). Extract and double-click **Install-GTAVI-P2P-Coop.cmd**."
+            --notes "Universal 2-4 Player Tailscale P2P Co-op mod for GTA VI Story Mode. **1-Click Install / Update:** Download and double-click **Update-GTAVI-P2P-Coop.cmd** (automatically removes old files and installs the newest version into Suspect Launcher)."

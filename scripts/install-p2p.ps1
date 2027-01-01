@@ -123,12 +123,25 @@ try {
     $nativesDir = Join-Path $shviDir 'natives'
     New-Item -ItemType Directory -Force -Path $modsRoot, $shviDir, $pluginDir, $nativesDir | Out-Null
 
-    # Clean up any old top-level shvi_core.dll / story_probe.asi from earlier installs so Suspect only loads p2p_loader.dll.
-    foreach ($old in @('shvi_core.dll', 'story_probe.asi')) {
-        $oldPath = Join-Path $modsRoot $old
-        if (Test-Path -LiteralPath $oldPath -PathType Leaf) {
-            Remove-Item -LiteralPath $oldPath -Force
-            Write-Host "[CLEAN] Removed old top-level $oldPath" -ForegroundColor Yellow
+    # Stop any lingering p2p_server.exe and remove old mod binaries cleanly before installing.
+    $srvProc = Get-Process -Name 'p2p_server' -ErrorAction SilentlyContinue
+    if ($srvProc) {
+        Stop-Process -Name 'p2p_server' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 350
+    }
+    foreach ($old in @(
+        (Join-Path $modsRoot 'p2p_loader.dll'),
+        (Join-Path $modsRoot 'shvi_core.dll'),
+        (Join-Path $modsRoot 'story_probe.asi'),
+        (Join-Path $modsRoot 'p2p_server.exe'),
+        (Join-Path $shviDir 'shvi_core.dll'),
+        (Join-Path $shviDir 'p2p_server.exe'),
+        (Join-Path $pluginDir 'story_probe.asi'),
+        (Join-Path $nativesDir '1794606036.json')
+    )) {
+        if (Test-Path -LiteralPath $old -PathType Leaf) {
+            Remove-Item -LiteralPath $old -Force
+            Write-Host "[CLEAN] Removed old $old" -ForegroundColor Yellow
         }
     }
 
@@ -170,7 +183,7 @@ try {
         }
     }
 
-    foreach ($helper in @('Configure-P2P.ps1', 'Allow-P2P-Firewall.cmd')) {
+    foreach ($helper in @('Configure-P2P.ps1', 'Allow-P2P-Firewall.cmd', 'Update-GTAVI-P2P-Coop.cmd')) {
         $hSrc = Join-Path $pkgRoot $helper
         if (Test-Path -LiteralPath $hSrc -PathType Leaf) {
             Copy-Item -LiteralPath $hSrc -Destination (Join-Path $modsRoot $helper) -Force
@@ -203,7 +216,7 @@ try {
     Write-Host "Next steps:" -ForegroundColor Cyan
     Write-Host "  1. Open Suspect Launcher and click Play."
     Write-Host "  2. Once in Story Mode, press F8 (or LB/L1 + D-pad Left)."
-    Write-Host "  3. Open 'Peer-to-Peer (P2P)' -> Host P2P Session (or Scan for LAN Hosts to join)."
+    Write-Host "  3. Open 'Multiplayer' -> Host Session (Tailscale P2P) or Scan for Hosts to join."
 } catch {
     Write-Host ""
     Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
