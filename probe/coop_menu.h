@@ -236,6 +236,24 @@ public:
                 Button(mp, "Teleport to Host", {Operation::P2PTeleportToHost})
                     .Hint("Warp your character to the host's current position");
             }
+            if (view.p2pConnected && view.clones[0].state == SlotState::Active) {
+                auto& outfitPage = menu_->AddPage("P2 / Ghost Character & Outfit");
+                mp.Submenu("P2 / Ghost Character & Outfit", outfitPage)
+                    .Tag(view.clones[0].character, kStatus)
+                    .Hint("Change P2/Ghost character outfit & hair (build 1794606036 swaps full story/NPC models)");
+                outfitPage.Section("Current: " + view.clones[0].character);
+                Button(outfitPage, "Borrow Nearby NPC Outfit & Hair", {Operation::BorrowNearby, 0})
+                    .Tag("Live", kTagOn)
+                    .Hint("Copy a nearby pedestrian's full outfit & hairstyle onto P2 / Ghost");
+                Button(outfitPage, "Reset to Default Character", {Operation::SetCloneCharacter, 0, -1, 0u})
+                    .Hint("Restore P2 / Ghost to the default protagonist model");
+                for (const auto& ch : view.clones[0].characters) {
+                    const bool current = (ch.name == view.clones[0].character);
+                    Button(outfitPage, ch.name, {Operation::SetCloneCharacter, 0, -1, ch.hash})
+                        .Tag(current ? "Active" : "", current ? kTagOn : kTagMuted)
+                        .Hint("Swap P2 / Ghost to " + ch.name + "'s outfit & hairstyle");
+                }
+            }
             Button(mp, view.p2pIsHost ? "Stop Host" : "Disconnect", {Operation::P2PDisconnect})
                 .Hint("End the current multiplayer session");
         }

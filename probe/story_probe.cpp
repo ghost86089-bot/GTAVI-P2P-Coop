@@ -4184,6 +4184,7 @@ void run(void*) {
     bool p2pGhostActive = false;
     coop_p2p::AnimState p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
     std::uint32_t p2pGhostPrevInteraction = 0;
+    std::uint32_t p2pGhostCharHash = 0;
     std::uint64_t p2pLastShotSentMs = 0;
     std::uint32_t p2pAppliedWeather = 0;
     const auto start_p2p_host_with_server = [&](std::uint16_t port, const std::string& name, std::uint64_t now, std::string& outErr) -> bool {
@@ -5642,6 +5643,9 @@ void run(void*) {
                         set_status(sharePickupsEnabled ? "P2-P4 pickups shared with team" : "Individual pickups");
                         break;
                     case coop_menu::Operation::SetCloneCharacter: {
+                        if (p2pGhostActive && command->slot == 0) {
+                            p2pGhostCharHash = command->hash;
+                        }
                         const auto actor = find_active_clone(clones, command->slot);
                         if (actor == clones.end() || cleaning(command->slot)) break;
                         if (hasInVeh && A::IS_PED_IN_ANY_VEHICLE(actor->actor, false, false, true)) {
@@ -6707,6 +6711,13 @@ void run(void*) {
                 coop_p2p::PlayerState ghostState = localState;
                 ghostState.pos.x += 2.2f;
                 ghostState.aimTarget.x += 2.2f;
+                if (p2pGhostCharHash != 0) {
+                    ghostState.charHash = p2pGhostCharHash;
+                    if (hasGetOutfit) {
+                        const auto go = A::_GET_PERSCHAR_OUTFIT(p2pGhostCharHash);
+                        if (dispatched()) ghostState.outfitHash = go;
+                    }
+                }
                 if (ghostState.flags & coop_p2p::PlayerFlags::kInVehicle) {
                     // Keep ghost on foot beside the vehicle during solo vehicle tests unless seated.
                     ghostState.flags &= ~(coop_p2p::PlayerFlags::kInVehicle | coop_p2p::PlayerFlags::kIsDriver);
