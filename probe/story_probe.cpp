@@ -457,6 +457,8 @@ struct CloneSlot {
     bool prevRemoteAiming = false;
     bool prevRemoteClimbing = false;
     bool prevRemoteReloading = false;
+    bool prevRemoteInCover = false;
+    bool prevRemoteParachuting = false;
     bool pendingAnimTransition = false;
     coop_p2p::AnimTransitionEvent queuedAnimTransition{};
 };
@@ -4372,6 +4374,16 @@ void run(void*) {
     const bool hasIsClimbing  = has("IS_PED_CLIMBING");
     const bool hasIsVaulting  = has("IS_PED_VAULTING");
     const bool hasTaskClimb   = has("TASK_CLIMB");
+    const bool hasIsSwimming  = has("IS_PED_SWIMMING");
+    const bool hasIsSwimUnder = has("IS_PED_SWIMMING_UNDER_WATER");
+    const bool hasIsParachute = has("IS_PED_IN_PARACHUTE_FREE_FALL");
+    const bool hasTaskParachute = has("TASK_PARACHUTE");
+    const bool hasGoingCover  = has("IS_PED_GOING_INTO_COVER");
+    const bool hasAimCover    = has("IS_PED_AIMING_FROM_COVER");
+    const bool hasTaskCover   = has("TASK_PUT_PED_DIRECTLY_INTO_COVER");
+    const bool hasTaskReload  = has("TASK_RELOAD_WEAPON");
+    const bool hasRunMelee    = has("IS_PED_RUNNING_MELEE_TASK");
+    const bool hasWpnReady    = has("IS_PED_WEAPON_READY_TO_SHOOT");
     const bool hasItemInteractRun   = has("IS_PED_RUNNING_TASK_ITEM_INTERACTION");
     const bool hasItemInteractGet   = has("GET_ITEM_INTERACTION_STATE");
     const bool hasItemInteractSet   = has("_SET_ITEM_INTERACTION_STATE");
@@ -6509,7 +6521,8 @@ void run(void*) {
             if (localDead) localState.flags |= coop_p2p::PlayerFlags::kIsDead;
             const bool localRagdoll = hasIsRagdoll && A::IS_PED_RAGDOLL(player);
             if (localRagdoll) localState.flags |= coop_p2p::PlayerFlags::kIsRagdoll;
-            const bool rawLocalAiming = hasFreeAimCheck && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX());
+            const bool rawLocalAiming = (hasFreeAimCheck && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX())) ||
+                                        (hasAimCover && A::IS_PED_AIMING_FROM_COVER(player) != 0);
             const bool localShooting = hasPedShooting && A::IS_PED_SHOOTING(player);
             if (rawLocalAiming || localShooting) p2pLocalAimHoldUntilMs = tNow + 80;
             const bool localAiming = rawLocalAiming || localShooting || (tNow < p2pLocalAimHoldUntilMs);
@@ -6517,8 +6530,18 @@ void run(void*) {
             if (localShooting) localState.flags |= coop_p2p::PlayerFlags::kIsFiring;
             const bool localReloading = ammoNatives.reloadState && A::IS_PED_RELOADING(player);
             if (localReloading) localState.flags |= coop_p2p::PlayerFlags::kIsReloading;
-            const bool localMelee = hasInMelee && A::IS_PED_IN_MELEE_COMBAT(player);
+            const bool localMelee = (hasInMelee && A::IS_PED_IN_MELEE_COMBAT(player)) ||
+                                    (hasRunMelee && A::IS_PED_RUNNING_MELEE_TASK(player));
             if (localMelee) localState.flags |= coop_p2p::PlayerFlags::kIsMelee;
+            const bool localSwimming = (hasIsSwimming && A::IS_PED_SWIMMING(player)) ||
+                                       (hasIsSwimUnder && A::IS_PED_SWIMMING_UNDER_WATER(player));
+            if (localSwimming) localState.flags |= coop_p2p::PlayerFlags::kIsSwimming;
+            const bool localParachuting = hasIsParachute && A::IS_PED_IN_PARACHUTE_FREE_FALL(player);
+            if (localParachuting) localState.flags |= coop_p2p::PlayerFlags::kIsParachuting;
+            const bool localInCover = (hasGoingCover && A::IS_PED_GOING_INTO_COVER(player) != 0) ||
+                                      (hasAimCover && A::IS_PED_AIMING_FROM_COVER(player) != 0);
+            if (localInCover) localState.flags |= coop_p2p::PlayerFlags::kIsInCover;
+            (void)hasWpnReady;
             const bool localJumping = hasIsJumping && A::IS_PED_JUMPING(player);
             if (localJumping) localState.flags |= coop_p2p::PlayerFlags::kIsJumping;
             const bool localFalling = hasIsFalling && A::IS_PED_FALLING(player);
@@ -6623,14 +6646,18 @@ void run(void*) {
                 }
             }
 
-            // Compute explicit AnimState for smooth remote animation state-machine transitions.
+            // Compute explicit AnimState covering all verified GTA VI player animations.
             if (localDead) localState.animState = coop_p2p::AnimState::Dead;
             else if (localRagdoll) localState.animState = coop_p2p::AnimState::Ragdoll;
             else if ((localState.flags & coop_p2p::PlayerFlags::kInVehicle) != 0) localState.animState = coop_p2p::AnimState::InVehicle;
+            else if (localParachuting) localState.animState = coop_p2p::AnimState::Parachute;
+            else if (localSwimming) localState.animState = coop_p2p::AnimState::Swim;
             else if (localClimbing) localState.animState = coop_p2p::AnimState::Climb;
             else if (localJumping) localState.animState = coop_p2p::AnimState::Jump;
             else if (localFalling) localState.animState = coop_p2p::AnimState::Fall;
             else if (tNow < p2pLocalLandUntilMs) localState.animState = coop_p2p::AnimState::Land;
+            else if (localReloading) localState.animState = coop_p2p::AnimState::Reload;
+            else if (localInCover && !localAiming) localState.animState = coop_p2p::AnimState::Cover;
             else if (localInteracting) localState.animState = coop_p2p::AnimState::Interact;
             else if (localShooting || localMelee) localState.animState = coop_p2p::AnimState::Combat;
             else if (localAiming) localState.animState = coop_p2p::AnimState::Aim;
@@ -7770,7 +7797,14 @@ void run(void*) {
                                                       rs.animState == coop_p2p::AnimState::Aim ||
                                                       rs.animState == coop_p2p::AnimState::Combat;
                             const bool remoteFiring = (rs.flags & coop_p2p::PlayerFlags::kIsFiring) != 0;
-                            const bool remoteReloading = (rs.flags & coop_p2p::PlayerFlags::kIsReloading) != 0;
+                            const bool remoteReloading = (rs.flags & coop_p2p::PlayerFlags::kIsReloading) != 0 ||
+                                                         rs.animState == coop_p2p::AnimState::Reload;
+                            const bool remoteSwimming = (rs.flags & coop_p2p::PlayerFlags::kIsSwimming) != 0 ||
+                                                        rs.animState == coop_p2p::AnimState::Swim;
+                            const bool remoteParachuting = (rs.flags & coop_p2p::PlayerFlags::kIsParachuting) != 0 ||
+                                                           rs.animState == coop_p2p::AnimState::Parachute;
+                            const bool remoteInCover = (rs.flags & coop_p2p::PlayerFlags::kIsInCover) != 0 ||
+                                                       rs.animState == coop_p2p::AnimState::Cover;
                             const bool remoteSprinting = (rs.flags & coop_p2p::PlayerFlags::kIsSprinting) != 0 ||
                                                          rs.animState == coop_p2p::AnimState::Sprint;
                             const bool remoteRunning = (rs.flags & coop_p2p::PlayerFlags::kIsRunning) != 0 ||
@@ -7871,7 +7905,35 @@ void run(void*) {
                                     c.smoothedPace = 0.0f;
                                 }
 
-                                if (airborne) {
+                                if (remoteParachuting) {
+                                    c.footAimTask.forget(c.actor);
+                                    if (!c.prevRemoteParachuting && hasTaskParachute) {
+                                        A::TASK_PARACHUTE(c.actor, true, false);
+                                    }
+                                    if (hasSetEntityVel && dist > 0.25f) {
+                                        A::SET_ENTITY_VELOCITY(c.actor, Vec3{
+                                            std::clamp(targetVel.x + dx * 2.0f, -15.0f, 15.0f),
+                                            std::clamp(targetVel.y + dy * 2.0f, -15.0f, 15.0f),
+                                            std::clamp(targetVel.z + dz * 2.0f, -20.0f, 10.0f)
+                                        });
+                                    }
+                                    if (hasHeading && absHdgErr > 0.30f) A::SET_ENTITY_HEADING(c.actor, headingRad);
+                                } else if (remoteSwimming) {
+                                    c.footAimTask.forget(c.actor);
+                                    if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, std::max(taskPace, 1.0f));
+                                    if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, headingRad);
+                                    if (hasSetEntityVel && dist > 0.20f) {
+                                        A::SET_ENTITY_VELOCITY(c.actor, Vec3{
+                                            std::clamp(targetVel.x + dx * 2.0f, -8.0f, 8.0f),
+                                            std::clamp(targetVel.y + dy * 2.0f, -8.0f, 8.0f),
+                                            std::clamp(targetVel.z + dz * 2.0f, -6.0f, 6.0f)
+                                        });
+                                    }
+                                    if (hasHeading && absHdgErr > 0.35f) {
+                                        const float stepHdg = coop_p2p::NormalizeHeadingRad(curHdgRad + hdgDelta * 0.35f);
+                                        A::SET_ENTITY_HEADING(c.actor, stepHdg);
+                                    }
+                                } else if (airborne) {
                                     c.footAimTask.forget(c.actor);
                                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                                     if (hasSetEntityVel && dist > 0.15f) {
@@ -7881,10 +7943,19 @@ void run(void*) {
                                         A::SET_ENTITY_VELOCITY(c.actor, Vec3{vx, vy, vz});
                                     }
                                     if (hasHeading && absHdgErr > 0.55f) A::SET_ENTITY_HEADING(c.actor, headingRad);
-                                } else if (remoteReloading && !c.prevRemoteReloading && hasReload) {
+                                } else if (remoteReloading && !c.prevRemoteReloading && (hasTaskReload || hasReload)) {
                                     c.footAimTask.forget(c.actor);
-                                    A::MAKE_PED_RELOAD(c.actor);
+                                    if (hasTaskReload) A::TASK_RELOAD_WEAPON(c.actor, true);
+                                    else A::MAKE_PED_RELOAD(c.actor);
                                     c.lastRemoteTaskMs = tNow;
+                                } else if (remoteInCover && !remoteAiming && hasTaskCover) {
+                                    c.footAimTask.forget(c.actor);
+                                    if (!c.prevRemoteInCover) {
+                                        A::TASK_PUT_PED_DIRECTLY_INTO_COVER(
+                                            c.actor, targetPos, -1, false, 0.0f, true, false, 0, false, false, false);
+                                        c.remoteLocomotionActive = false;
+                                        c.lastRemoteTaskMs = tNow;
+                                    }
                                 } else if (remoteAiming && hasAimWalkTask) {
                                     // Instant aim-in on transition + proven AimWalkTask (20m stand goal + smooth strafing)
                                     // + zero-delay _SHOOT_TRIGGER_AT_COORDS recoil & muzzle flash!
@@ -8026,6 +8097,8 @@ void run(void*) {
                                 c.prevRemoteAiming = remoteAiming;
                                 c.prevRemoteClimbing = remoteClimbing;
                                 c.prevRemoteReloading = remoteReloading;
+                                c.prevRemoteInCover = remoteInCover;
+                                c.prevRemoteParachuting = remoteParachuting;
                                 c.lastRemoteAnimState = rs.animState;
                             }
                         }

@@ -58,6 +58,9 @@ inline constexpr std::uint32_t kIsMelee       = 1u << 12;
 inline constexpr std::uint32_t kIsClimbing    = 1u << 13;
 inline constexpr std::uint32_t kIsInteracting = 1u << 14;
 inline constexpr std::uint32_t kIsReloading   = 1u << 15;
+inline constexpr std::uint32_t kIsSwimming    = 1u << 16;
+inline constexpr std::uint32_t kIsInCover     = 1u << 17;
+inline constexpr std::uint32_t kIsParachuting = 1u << 18;
 } // namespace PlayerFlags
 
 enum class AnimState : std::uint8_t {
@@ -75,7 +78,11 @@ enum class AnimState : std::uint8_t {
     Dead      = 11,
     InVehicle = 12,
     Interact  = 13,
-    Climb     = 14
+    Climb     = 14,
+    Cover     = 15,
+    Swim      = 16,
+    Parachute = 17,
+    Reload    = 18
 };
 
 const char* AnimStateName(AnimState state);
