@@ -459,6 +459,7 @@ struct CloneSlot {
     bool prevRemoteReloading = false;
     bool prevRemoteInCover = false;
     bool prevRemoteParachuting = false;
+    bool prevRemotePhone = false;
     bool pendingAnimTransition = false;
     coop_p2p::AnimTransitionEvent queuedAnimTransition{};
 };
@@ -4385,6 +4386,8 @@ void run(void*) {
     const bool hasTaskReload  = has("TASK_RELOAD_WEAPON");
     const bool hasRunMelee    = has("IS_PED_RUNNING_MELEE_TASK");
     const bool hasWpnReady    = has("IS_PED_WEAPON_READY_TO_SHOOT");
+    const bool hasMobilePhone = has("IS_PED_RUNNING_MOBILE_PHONE_TASK");
+    const bool hasScenarioInPlace = has("TASK_START_SCENARIO_IN_PLACE_HASH");
     const bool hasItemInteractRun   = has("IS_PED_RUNNING_TASK_ITEM_INTERACTION");
     const bool hasItemInteractGet   = has("GET_ITEM_INTERACTION_STATE");
     const bool hasItemInteractSet   = has("_SET_ITEM_INTERACTION_STATE");
@@ -6545,6 +6548,8 @@ void run(void*) {
             const bool localInCover = (hasGoingCover && A::IS_PED_GOING_INTO_COVER(player) != 0) ||
                                       (hasAimCover && A::IS_PED_AIMING_FROM_COVER(player) != 0);
             if (localInCover) localState.flags |= coop_p2p::PlayerFlags::kIsInCover;
+            const bool localUsingPhone = hasMobilePhone && A::IS_PED_RUNNING_MOBILE_PHONE_TASK(player, true);
+            if (localUsingPhone) localState.flags |= coop_p2p::PlayerFlags::kIsUsingPhone;
             (void)hasWpnReady;
             const bool localJumping = hasIsJumping && A::IS_PED_JUMPING(player);
             if (localJumping) localState.flags |= coop_p2p::PlayerFlags::kIsJumping;
@@ -6663,6 +6668,7 @@ void run(void*) {
             else if (localReloading) localState.animState = coop_p2p::AnimState::Reload;
             else if (localInCover && !localAiming) localState.animState = coop_p2p::AnimState::Cover;
             else if (localInteracting) localState.animState = coop_p2p::AnimState::Interact;
+            else if (localUsingPhone && !localWalking && !localRunning && !localSprinting) localState.animState = coop_p2p::AnimState::Phone;
             else if (localShooting || localMelee) localState.animState = coop_p2p::AnimState::Combat;
             else if (localAiming) localState.animState = coop_p2p::AnimState::Aim;
             else if (localCrouching) localState.animState = coop_p2p::AnimState::Crouch;
@@ -7816,6 +7822,8 @@ void run(void*) {
                                                            rs.animState == coop_p2p::AnimState::Parachute;
                             const bool remoteInCover = (rs.flags & coop_p2p::PlayerFlags::kIsInCover) != 0 ||
                                                        rs.animState == coop_p2p::AnimState::Cover;
+                            const bool remoteUsingPhone = (rs.flags & coop_p2p::PlayerFlags::kIsUsingPhone) != 0 ||
+                                                          rs.animState == coop_p2p::AnimState::Phone;
                             const bool remoteSprinting = (rs.flags & coop_p2p::PlayerFlags::kIsSprinting) != 0 ||
                                                          rs.animState == coop_p2p::AnimState::Sprint;
                             const bool remoteRunning = (rs.flags & coop_p2p::PlayerFlags::kIsRunning) != 0 ||
@@ -8060,12 +8068,18 @@ void run(void*) {
                                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, 0.0f);
                                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                                     if (hadAim || c.remoteLocomotionActive || c.prevRemoteAiming ||
+                                        (c.prevRemotePhone && !remoteUsingPhone) ||
                                         (stateChanged && c.lastRemoteAnimState != coop_p2p::AnimState::Idle)) {
                                         if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                                         else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, false, false);
                                         c.remoteLocomotionActive = false;
                                         c.lastRemoteTaskHdgRad = -10.0f;
                                         c.lastRemoteTaskPace = 0.0f;
+                                        c.lastRemoteTaskMs = tNow;
+                                    }
+                                    if (remoteUsingPhone && !c.prevRemotePhone && hasScenarioInPlace) {
+                                        A::TASK_START_SCENARIO_IN_PLACE_HASH(
+                                            c.actor, joaat("WORLD_HUMAN_STAND_MOBILE"), -1, true, 0u, -1.0f, false);
                                         c.lastRemoteTaskMs = tNow;
                                     }
                                     if (absHdgErr > 0.25f) {
@@ -8110,6 +8124,7 @@ void run(void*) {
                                 c.prevRemoteReloading = remoteReloading;
                                 c.prevRemoteInCover = remoteInCover;
                                 c.prevRemoteParachuting = remoteParachuting;
+                                c.prevRemotePhone = remoteUsingPhone;
                                 c.lastRemoteAnimState = rs.animState;
                             }
                         }

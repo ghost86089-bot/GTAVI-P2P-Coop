@@ -389,6 +389,7 @@ const char* AnimStateName(AnimState state) {
         case AnimState::Swim:      return "Swim";
         case AnimState::Parachute: return "Parachute";
         case AnimState::Reload:    return "Reload";
+        case AnimState::Phone:     return "Phone";
     }
     return "Unknown";
 }
@@ -445,7 +446,7 @@ bool DecodePlayerState(const std::uint8_t* data, std::size_t size, std::uint32_t
         !r.i16(s.health) || !r.i16(s.maxHealth) || !r.u32(s.modelHash) || !r.u32(s.charHash) || !r.u32(s.outfitHash)) {
         return false;
     }
-    if (rawAnim > static_cast<std::uint8_t>(AnimState::Reload)) return false;
+    if (rawAnim > static_cast<std::uint8_t>(AnimState::Phone)) return false;
     if (!valid_vec3_bounds(s.pos, kMaxValidCoord) || !valid_vec3_bounds(s.vel, kMaxValidVel)) return false;
     s.animState = static_cast<AnimState>(rawAnim);
     s.heading = NormalizeHeadingRad(s.heading);
@@ -566,8 +567,8 @@ bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::
         !r.vec3(ev.pos)) {
         return false;
     }
-    if (rawFrom > static_cast<std::uint8_t>(AnimState::Reload) ||
-        rawTo > static_cast<std::uint8_t>(AnimState::Reload)) {
+    if (rawFrom > static_cast<std::uint8_t>(AnimState::Phone) ||
+        rawTo > static_cast<std::uint8_t>(AnimState::Phone)) {
         return false;
     }
     if (!valid_vec3_bounds(ev.pos, kMaxValidCoord)) return false;

@@ -61,6 +61,7 @@ inline constexpr std::uint32_t kIsReloading   = 1u << 15;
 inline constexpr std::uint32_t kIsSwimming    = 1u << 16;
 inline constexpr std::uint32_t kIsInCover     = 1u << 17;
 inline constexpr std::uint32_t kIsParachuting = 1u << 18;
+inline constexpr std::uint32_t kIsUsingPhone  = 1u << 19;
 } // namespace PlayerFlags
 
 enum class AnimState : std::uint8_t {
@@ -82,7 +83,8 @@ enum class AnimState : std::uint8_t {
     Cover     = 15,
     Swim      = 16,
     Parachute = 17,
-    Reload    = 18
+    Reload    = 18,
+    Phone     = 19
 };
 
 const char* AnimStateName(AnimState state);
