@@ -57,6 +57,7 @@ inline constexpr std::uint32_t kIsFalling     = 1u << 11;
 inline constexpr std::uint32_t kIsMelee       = 1u << 12;
 inline constexpr std::uint32_t kIsClimbing    = 1u << 13;
 inline constexpr std::uint32_t kIsInteracting = 1u << 14;
+inline constexpr std::uint32_t kIsReloading   = 1u << 15;
 } // namespace PlayerFlags
 
 enum class AnimState : std::uint8_t {
@@ -219,7 +220,7 @@ struct DiscoveredHost {
 class PeerInterpolator {
 public:
     static constexpr std::size_t kMaxSnapshots = 16;
-    static constexpr std::uint64_t kDefaultInterpDelayMs = 45;
+    static constexpr std::uint64_t kDefaultInterpDelayMs = 28;
 
     void Reset();
     void SetInterpDelayMs(std::uint64_t delayMs);

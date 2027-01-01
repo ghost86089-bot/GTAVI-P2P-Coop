@@ -1,7 +1,7 @@
 <# :
 @echo off
 setlocal
-title GTAVI-P2P-Coop 1-Click Installer & Auto-Updater
+title GTAVI-P2P-Coop 1-Click Installer and Auto-Updater
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ((Get-Content -LiteralPath '%~f0' -Raw))"
 set "EC=%ERRORLEVEL%"
 echo.
@@ -65,12 +65,21 @@ try {
         throw 'GTA VI (game_scarlett_master.exe) is currently running. Please close the game first, then double-click this updater again.'
     }
 
-    # Stop any lingering p2p_server.exe so old binaries are unlocked
+    # Stop any lingering p2p_server.exe gracefully via UDP ServerShutdown (works even if elevated!), then fallback to Stop-Process.
     $srvProc = Get-Process -Name 'p2p_server' -ErrorAction SilentlyContinue
     if ($srvProc) {
         Write-Host '[CLEAN] Stopping running p2p_server.exe...' -ForegroundColor Yellow
+        try {
+            $udp = New-Object System.Net.Sockets.UdpClient
+            foreach ($ver in @(3, 2, 1)) {
+                [byte[]]$pkt = @(0x34, 0x50, 0x32, 0x50, [byte]$ver, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00)
+                $null = $udp.Send($pkt, $pkt.Length, '127.0.0.1', 7777)
+            }
+            $udp.Close()
+        } catch {}
+        Start-Sleep -Milliseconds 350
         Stop-Process -Name 'p2p_server' -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 350
     }
 
     # 2. Resolve Suspect mods folder & check installed version
