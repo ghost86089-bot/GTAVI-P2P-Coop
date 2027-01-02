@@ -29,7 +29,7 @@ enum class Operation {
     P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered,
     P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard, P2PToggleGhost,
     P2PSyncP1Outfit, P2PToggleGhostOutfitSync, P2PWardrobePrev, P2PWardrobeNext, P2PWardrobeEquip,
-    P2PWardrobeRefresh, P2PWardrobeRemoveLast
+    P2PWardrobeRefresh, P2PWardrobeRemoveLast, P2PToggleControlP2
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -140,6 +140,7 @@ struct View {
     std::vector<P2PPeerRow> p2pPeers;
     bool p2pLanScanning = false;
     bool p2pGhostActive = false;
+    bool p2pControlP2 = false;
     bool p2pWardrobeReady = false;
     bool p2pGhostAutoSyncOutfit = true;
     std::string p2pOutfitStatus;
@@ -170,6 +171,7 @@ struct View {
             p2pHasMultipleIps == other.p2pHasMultipleIps && p2pLastError == other.p2pLastError &&
             p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
             p2pGhostActive == other.p2pGhostActive &&
+            p2pControlP2 == other.p2pControlP2 &&
             p2pWardrobeReady == other.p2pWardrobeReady &&
             p2pGhostAutoSyncOutfit == other.p2pGhostAutoSyncOutfit &&
             p2pOutfitStatus == other.p2pOutfitStatus &&
@@ -251,6 +253,10 @@ public:
                     .Hint("Warp your character to the host's current position");
             }
             if (view.p2pConnected && view.clones[0].state == SlotState::Active) {
+                Button(mp, view.p2pControlP2 ? "Return Control to P1 (F9)" : "Control P2 / Ghost (Test Anim Sync)",
+                       {Operation::P2PToggleControlP2})
+                    .Tag(view.p2pControlP2 ? "Controlling P2" : "Off", view.p2pControlP2 ? kTagOn : kTagMuted)
+                    .Hint("Drive P2 / Ghost directly with WASD/Shift/Space/Mouse (P1 stands still). Press F9 or click again to return to P1");
                 auto& outfitPage = menu_->AddPage("P2 / Ghost Wardrobe & Outfit");
                 mp.Submenu("P2 / Ghost Wardrobe & Outfit", outfitPage)
                     .Tag(view.p2pWardrobeReady ? (view.p2pOutfitStatus.empty() ? "Wardrobe" : view.p2pOutfitStatus)

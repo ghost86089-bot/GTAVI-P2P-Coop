@@ -4188,6 +4188,8 @@ void run(void*) {
     // Solo-testing Ghost Player (connects over real loopback UDP to test positioning & animation sync)
     coop_p2p::Session p2pGhostSession;
     bool p2pGhostActive = false;
+    bool p2pControlP2 = false;
+    bool p2pPrevF9Down = false;
     bool p2pGhostAutoSyncOutfit = true;
     coop_p2p::AnimState p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
     std::uint32_t p2pGhostPrevInteraction = 0;
@@ -5212,6 +5214,7 @@ void run(void*) {
                 }
                 view.p2pLanScanning = p2pLanScanning && !p2pSession.IsActive();
                 view.p2pGhostActive = p2pGhostActive && p2pGhostSession.IsActive();
+                view.p2pControlP2 = p2pControlP2;
                 view.p2pWardrobeReady = coop_wardrobe::CanEquip() && hasEquipPieceNative;
                 view.p2pGhostAutoSyncOutfit = p2pGhostAutoSyncOutfit;
                 view.p2pWardrobeCount = static_cast<int>(p2pWardrobeItems.size());
@@ -5534,6 +5537,7 @@ void run(void*) {
                         if (p2pGhostActive) {
                             p2pGhostSession.Stop();
                             p2pGhostActive = false;
+                            p2pControlP2 = false;
                             api->log("story_probe: Ghost Player (Test) stopped");
                             set_status("Ghost Player stopped");
                         } else {
@@ -5561,6 +5565,22 @@ void run(void*) {
                                     set_status(p2pGhostSession.LastError().c_str());
                                 }
                             }
+                        }
+                        break;
+                    }
+                    case coop_menu::Operation::P2PToggleControlP2: {
+                        const auto c0 = find_active_clone(clones, 0);
+                        if (c0 != clones.end()) {
+                            p2pControlP2 = !p2pControlP2;
+                            api->log(p2pControlP2
+                                ? "story_probe: Control P2 / Ghost ENABLED (WASD/Shift/Space/Mouse drives P2; F9 returns to P1)"
+                                : "story_probe: Control returned to P1");
+                            set_status(p2pControlP2
+                                ? "Controlling P2 / Ghost (WASD/Shift/Space/Mouse) - Press F9 to return to P1"
+                                : "Returned control to P1");
+                        } else {
+                            p2pControlP2 = false;
+                            set_status("Spawn Ghost Player or connect P2 first");
                         }
                         break;
                     }
@@ -7999,8 +8019,54 @@ void run(void*) {
                 }
             }
 
+            // F9 quick hotkey to toggle direct control of P2 / Ghost (and auto-reset if P2 disappears).
+            {
+                const bool p2Active = find_active_clone(clones, 0) != clones.end();
+                if (!p2Active || !p2pSession.IsConnected()) {
+                    p2pControlP2 = false;
+                } else {
+                    const bool f9Down = key_down(0x78 /* VK_F9 */);
+                    if (f9Down && !p2pPrevF9Down) {
+                        p2pControlP2 = !p2pControlP2;
+                        api->log(p2pControlP2
+                            ? "story_probe: F9 -> Controlling P2 / Ghost"
+                            : "story_probe: F9 -> Returned control to P1");
+                        set_status(p2pControlP2
+                            ? "Controlling P2 / Ghost (WASD/Shift/Space/Mouse) - Press F9 to return to P1"
+                            : "Returned control to P1");
+                    }
+                    p2pPrevF9Down = f9Down;
+                }
+                if (p2pControlP2 && hasDisableControl) {
+                    // Hold P1 still while keeping camera look free so you can watch P2 move & animate.
+                    static constexpr std::uint32_t kP1FreezeControls[] = {
+                        0xF84FA74Fu, // INPUT_AIM
+                        0x07CE1E61u, // INPUT_ATTACK
+                        0x406ADFAEu, // INPUT_ACCURATE_AIM
+                        0xF8982F00u, // INPUT_INTERACT_LOCKON
+                        joaat("INPUT_MOVE_LR"),
+                        joaat("INPUT_MOVE_UD"),
+                        joaat("INPUT_MOVE_UP_ONLY"),
+                        joaat("INPUT_MOVE_DOWN_ONLY"),
+                        joaat("INPUT_MOVE_LEFT_ONLY"),
+                        joaat("INPUT_MOVE_RIGHT_ONLY"),
+                        joaat("INPUT_SPRINT"),
+                        joaat("INPUT_JUMP"),
+                        joaat("INPUT_DUCK"),
+                        joaat("INPUT_ENTER"),
+                        joaat("INPUT_RELOAD"),
+                        joaat("INPUT_MELEE_ATTACK_LIGHT"),
+                        joaat("INPUT_MELEE_ATTACK_HEAVY"),
+                        joaat("INPUT_COVER"),
+                    };
+                    for (std::uint32_t ctrl : kP1FreezeControls) {
+                        A::DISABLE_CONTROL_ACTION(0, ctrl, true);
+                    }
+                }
+            }
+
             // Peer-to-Peer Remote Player Synchronization
-            if (p2pSession.IsConnected()) {
+            if (p2pSession.IsConnected() && !(p2pControlP2 && c.slotId == 0)) {
                 const int peerSlot = p2pSession.CloneSlotToPeerSlot(c.slotId);
                 if (peerSlot >= 0 && p2pSession.Peers()[peerSlot].connected) {
                     c.isRemotePeer = true;
@@ -8560,7 +8626,10 @@ void run(void*) {
             }
             c.isRemotePeer = false;
 
-            const InputDevice device = activeDevice(c);
+            const InputDevice device = (p2pControlP2 && c.slotId == 0)
+                ? (padConnected[0] && !key_down(kVkW) && !key_down(kVkA) && !key_down(kVkS) && !key_down(kVkD)
+                   ? InputDevice::Pad0 : InputDevice::Keyboard)
+                : activeDevice(c);
             CloneInput in = device == InputDevice::None ? CloneInput{} :
                 read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle,
                                   prevWeaponCycle, prevInteract, keyboardInput);
