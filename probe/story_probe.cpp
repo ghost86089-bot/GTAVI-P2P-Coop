@@ -1115,7 +1115,7 @@ struct CoopCamera {
                                        {up.x, up.y, up.z, 0.0f},
                                        {camPos.x, camPos.y, camPos.z, 1.0f}},
                                       fov,
-                                      {camVel.x, camVel.y, camVel.z, 0.0f}};
+                                      {camVel.x, camVel.y, camVel.z}};
             const bool hasMoving = useMovingVel && shvi::api()->native_exists(kPublishMovingCoopView) != 0;
             const std::int32_t res = hasMoving
                 ? shvi::invoke<std::int32_t>(kPublishMovingCoopView, &view)
