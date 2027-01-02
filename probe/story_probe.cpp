@@ -1049,8 +1049,11 @@ struct CoopCamera {
         groupSpread = std::sqrt(maxD2);
     }
 
+    Vec3 smoothedCamVel{0.0f, 0.0f, 0.0f};
+
     void update(const std::vector<Vec3>& positions, float dt,
-                bool hasGameplayRot, Vec3 gameplayRotRad, bool lookingBehind) {
+                bool hasGameplayRot, Vec3 gameplayRotRad, bool lookingBehind,
+                bool singleInVeh = false, Vec3 targetVel = {}) {
         update_group(positions);
         if (hasGameplayRot && finite(gameplayRotRad) && !lookingBehind) {
             yawRad = wrap_rad(gameplayRotRad.z);
@@ -1061,15 +1064,30 @@ struct CoopCamera {
         // or San Andreas Co-Op zoom & elevation curve when framing multiple players.
         const bool singleTarget = (positions.size() == 1);
         float effSpread = clampf(groupSpread, 0.0f, 24.0f);
-        float baseDist   = singleTarget ? 3.8f  : clampf(5.8f + effSpread * 1.45f, 5.8f, 34.0f);
-        float baseHeight = singleTarget ? 1.45f : clampf(2.5f + effSpread * 0.72f, 2.5f, 19.5f);
-        float targetFov  = singleTarget ? 54.0f : clampf(55.0f + effSpread * 0.45f, 55.0f, 68.0f);
+        float baseDist   = singleTarget ? (singleInVeh ? 6.2f : 3.8f)  : clampf(5.8f + effSpread * 1.45f, 5.8f, 34.0f);
+        float baseHeight = singleTarget ? (singleInVeh ? 2.1f : 1.45f) : clampf(2.5f + effSpread * 0.72f, 2.5f, 19.5f);
+        float targetFov  = singleTarget ? (singleInVeh ? 58.0f : 54.0f) : clampf(55.0f + effSpread * 0.45f, 55.0f, 68.0f);
 
         float targetRadius = std::hypot(baseDist, baseHeight);
         float basePitch    = std::atan2(baseHeight, baseDist);
         float targetPitch  = clampf(basePitch + userPitchOffset, 0.10f, 1.15f);
 
-        Vec3 desiredLook{groupCenter.x, groupCenter.y, groupCenter.z + 0.65f};
+        // Low-pass filter real entity/vehicle velocity for silky-smooth motion-compensated camera frames.
+        if (singleTarget && finite(targetVel)) {
+            const float velAlpha = 1.0f - std::exp(-10.0f * dt);
+            smoothedCamVel.x += (std::clamp(targetVel.x, -45.0f, 45.0f) - smoothedCamVel.x) * velAlpha;
+            smoothedCamVel.y += (std::clamp(targetVel.y, -45.0f, 45.0f) - smoothedCamVel.y) * velAlpha;
+            smoothedCamVel.z += (std::clamp(targetVel.z, -25.0f, 25.0f) - smoothedCamVel.z) * velAlpha;
+        } else {
+            smoothedCamVel = {0.0f, 0.0f, 0.0f};
+        }
+
+        const float leadSec = singleTarget ? (0.35f * dt) : 0.0f;
+        Vec3 desiredLook{
+            groupCenter.x + smoothedCamVel.x * leadSec,
+            groupCenter.y + smoothedCamVel.y * leadSec,
+            groupCenter.z + (singleInVeh ? 0.55f : 0.65f) + smoothedCamVel.z * leadSec
+        };
 
         if (dist_sq(lookAt, desiredLook) > 35.0f * 35.0f) {
             lookAt = desiredLook;
@@ -1077,16 +1095,15 @@ struct CoopCamera {
             currentPitch = targetPitch;
             fov = targetFov;
         } else {
-            float lookAlpha  = 1.0f - std::exp(-(singleTarget ? 22.0f : 11.0f) * dt);
-            float zoomAlpha  = 1.0f - std::exp(-(singleTarget ? 10.0f : 4.5f) * dt);
-            float pitchAlpha = 1.0f - std::exp(-(singleTarget ? 18.0f : 12.0f) * dt);
+            float lookAlpha  = 1.0f - std::exp(-(singleTarget ? (singleInVeh ? 26.0f : 16.0f) : 11.0f) * dt);
+            float zoomAlpha  = 1.0f - std::exp(-(singleTarget ? 8.0f : 4.5f) * dt);
+            float pitchAlpha = 1.0f - std::exp(-(singleTarget ? 16.0f : 12.0f) * dt);
             lookAt = lerp_vec3(lookAt, desiredLook, lookAlpha);
             currentRadius = currentRadius + (targetRadius - currentRadius) * zoomAlpha;
             currentPitch  = currentPitch  + (targetPitch  - currentPitch)  * pitchAlpha;
             fov = fov + (targetFov - fov) * zoomAlpha;
         }
 
-        const Vec3 prevCamPos = camPos;
         float fx = -std::sin(yawRad);
         float fy =  std::cos(yawRad);
         float horiz = currentRadius * std::cos(currentPitch);
@@ -1097,14 +1114,7 @@ struct CoopCamera {
             lookAt.z + vert
         };
 
-        Vec3 camVel{0.0f, 0.0f, 0.0f};
-        if (singleTarget && dt > 0.001f && finite(prevCamPos) && dist_sq(prevCamPos, camPos) < 25.0f * 25.0f) {
-            camVel.x = std::clamp((camPos.x - prevCamPos.x) / dt, -20.0f, 20.0f);
-            camVel.y = std::clamp((camPos.y - prevCamPos.y) / dt, -20.0f, 20.0f);
-            camVel.z = std::clamp((camPos.z - prevCamPos.z) / dt, -15.0f, 15.0f);
-        }
-
-        publish_view(dt, singleTarget, camVel);
+        publish_view(dt, singleTarget, smoothedCamVel);
     }
 
     void publish_view(float dt, bool useMovingVel = false, Vec3 camVel = {}) {
@@ -4215,6 +4225,8 @@ void run(void*) {
     bool p2pControlP2 = false;
     bool p2pControlP2CamPrev = false;
     bool p2pPrevF9Down = false;
+    std::uint64_t p2pLastFocusRefreshMs = 0;
+    std::uint32_t p2pControlLastSyncedWpn = 0;
     bool p2pGhostAutoSyncOutfit = true;
     coop_p2p::AnimState p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
     std::uint32_t p2pGhostPrevInteraction = 0;
@@ -4432,6 +4444,9 @@ void run(void*) {
     const bool hasHeldWpn       = has("_GET_PED_CURRENT_HELD_WEAPON");
     const bool hasAimWalkTask   = has("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD");
     const bool hasCombatPed     = has("TASK_COMBAT_PED");
+    const bool hasSetMeleeAct   = has("_SET_PED_MELEE_ACTION");
+    const bool hasSetFocusEnt   = has("SET_FOCUS_ENTITY");
+    const bool hasClearFocus    = has("CLEAR_FOCUS");
     const bool hasVehAimCoord   = has("TASK_VEHICLE_AIM_AT_COORD");
     const bool hasVehAimPed     = has("TASK_VEHICLE_AIM_AT_PED");
     const bool hasBestWpn       = has("GET_BEST_PED_WEAPON");
@@ -7703,22 +7718,59 @@ void run(void*) {
             release_coop_view();
         }
         chasePublished = chaseView.has_value();
-        // Swap camera onto P2 / Ghost whenever "Control P2 / Ghost" is active, and release back to P1 when turned off.
+        // Swap camera & engine physics/LOD focus onto P2 / Ghost whenever "Control P2 / Ghost" is active
+        // (fixes floating hair & distant streaming pop-in), and release cleanly back to P1 when turned off.
         if (p2pControlP2 != p2pControlP2CamPrev) {
             p2pControlP2CamPrev = p2pControlP2;
+            p2pControlLastSyncedWpn = 0;
             if (p2pControlP2 && coopCam.supported) {
                 coopCam.set_selected(true);
                 coopCam.hasPose = false;
                 coopCam.nextAttemptMs = 0;
+                p2pLastFocusRefreshMs = 0;
             } else if (!p2pControlP2) {
                 coopCam.set_selected(false);
+                if (hasClearFocus) A::CLEAR_FOCUS();
             }
         }
         std::vector<Vec3> camPositions = groupPositions;
+        bool p2CamInVeh = false;
+        Vec3 p2CamVel{0.0f, 0.0f, 0.0f};
         if (p2pControlP2) {
             for (std::size_t i = 0; i < clones.size(); ++i) {
                 if (clones[i].slotId == 0 && finite(clonePositions[i])) {
                     camPositions = {clonePositions[i]};
+                    p2CamInVeh = cloneInVehList[i];
+                    if (hasSetFocusEnt && tNow - p2pLastFocusRefreshMs >= 500) {
+                        A::SET_FOCUS_ENTITY(clones[i].actor);
+                        p2pLastFocusRefreshMs = tNow;
+                    }
+                    if (hasEntityVelocity) {
+                        Ref velEnt = clones[i].actor;
+                        if (p2CamInVeh && hasGetVehUsing) {
+                            const Ref v = A::GET_VEHICLE_PED_IS_USING(clones[i].actor, false);
+                            if (valid(v)) velEnt = v;
+                        }
+                        const Vec3 v = shvi::invoke<Vec3>(kGetEntityVelocity, velEnt.lo, velEnt.hi);
+                        if (dispatched() && finite(v)) p2CamVel = v;
+                    }
+                    // Sync whatever weapon/fists you pick in the native Tab inventory wheel onto P2!
+                    if (protCurWpn != 0 && protCurWpn != p2pControlLastSyncedWpn && hasSetWeapon) {
+                        p2pControlLastSyncedWpn = protCurWpn;
+                        constexpr std::uint32_t kUnarmedWpn = 0xA2719263u;
+                        clones[i].lastEquippedWeapon = (protCurWpn == kUnarmedWpn) ? 0u : protCurWpn;
+                        clones[i].pendingEquipWeapon = clones[i].lastEquippedWeapon;
+                        clones[i].pendingEquipUntilMs = 0;
+                        if (protCurWpn != kUnarmedWpn && hasGiveWpnCol &&
+                            (!hasHasWeapon || !A::HAS_PED_GOT_WEAPON(clones[i].actor, protCurWpn, 0, false))) {
+                            const auto loadout = loadout_for_weapon_group(protCurWpn, hasWpnGroup);
+                            if (loadout != 0 && clones[i].activeLoadout != loadout) {
+                                arm_clone(clones[i], hasGiveWpnCol, loadout);
+                            }
+                            clones[i].pendingEquipUntilMs = tNow + 3000;
+                        }
+                        A::SET_CURRENT_PED_WEAPON(clones[i].actor, protCurWpn, true, 0, false, false, 4);
+                    }
                     break;
                 }
             }
@@ -7761,7 +7813,7 @@ void run(void*) {
             const bool followGameplayOrbit = gameplayView && !cinematicView && hasCamRot && !suppressOrbit;
             const Vec3 grot = followGameplayOrbit ? A::GET_GAMEPLAY_CAM_ROT(2) : Vec3{};
             const bool lookingBehind = followGameplayOrbit && hasLookBehind && A::IS_GAMEPLAY_CAM_LOOKING_BEHIND();
-            coopCam.update(camPositions, dt, followGameplayOrbit && finite(grot), grot, lookingBehind);
+            coopCam.update(camPositions, dt, followGameplayOrbit && finite(grot), grot, lookingBehind, p2CamInVeh, p2CamVel);
             if (!wasRendering && coopCam.renderConfirmed) {
                 update_hud_ready(clones, true, winmmPads);
             }
@@ -8106,7 +8158,6 @@ void run(void*) {
                         joaat("INPUT_MELEE_ATTACK_LIGHT"),
                         joaat("INPUT_MELEE_ATTACK_HEAVY"),
                         joaat("INPUT_COVER"),
-                        kOpenWeaponWheel,
                     };
                     for (std::uint32_t ctrl : kP1FreezeControls) {
                         A::DISABLE_CONTROL_ACTION(0, ctrl, true);
@@ -9197,7 +9248,7 @@ void run(void*) {
             c.shuffleUntilMs = 0;
             c.currentSteerBias = 0.0f;
 
-            if (in.weaponCyclePressed) {
+            if (in.weaponCyclePressed && !(p2pControlP2 && c.slotId == 0)) {
                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                    hasBestWpn, hasHeldWpn, false, hasWpnGroup, tNow);
             }
@@ -9228,11 +9279,24 @@ void run(void*) {
                 const bool armedNow = is_firearm_weapon(w);
 
                 if (!armedNow) {
-                    // Unarmed melee attack against closest foe in front
-                    if (in.fire && valid(target) && hasCombatPed &&
-                        (!c.meleeTaskIssued || tNow - c.lastMeleeTaskMs >= 2000)) {
-                        A::TASK_COMBAT_PED(c.actor, target, 0, 0, 0, 0);
-                        if (dispatched()) {
+                    // Unarmed / melee weapon attack on Left-Click: strike nearest ped in front,
+                    // or swing in open air via _SET_PED_MELEE_ACTION so Left-Click always melees!
+                    if (in.fire && (!c.meleeTaskIssued || tNow - c.lastMeleeTaskMs >= 550)) {
+                        if (hasHeading) {
+                            const float meleeHdg = valid(target)
+                                ? wrap_rad(std::atan2(-(aimPos.x - cpos.x), aimPos.y - cpos.y))
+                                : wrap_rad(std::atan2(-camFx, camFy));
+                            A::SET_ENTITY_HEADING(c.actor, meleeHdg);
+                        }
+                        bool swung = false;
+                        if (valid(target) && hasCombatPed) {
+                            A::TASK_COMBAT_PED(c.actor, target, 0, 0, 0, 0);
+                            swung = dispatched();
+                        }
+                        if (!swung && hasSetMeleeAct) {
+                            swung = A::_SET_PED_MELEE_ACTION(c.actor, joaat("MELEE_LIGHT_ATTACK"));
+                        }
+                        if (swung) {
                             c.footAimTask.forget(c.actor);
                             c.meleeTaskIssued = true;
                             c.lastMeleeTaskMs = tNow;
