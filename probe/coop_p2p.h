@@ -212,7 +212,23 @@ enum class PacketType : std::uint8_t {
     DiscoverReq  = 13,
     DiscoverResp = 14,
     ServerShutdown = 15,
-    AnimEvent    = 16
+    AnimEvent    = 16,
+    OutfitSync   = 17
+};
+
+inline constexpr std::size_t kMaxOutfitPieces = 64;
+
+struct OutfitPieceWire {
+    std::uint32_t item = 0;
+    std::uint32_t category = 0;
+    std::array<std::uint8_t, 12> key{};
+};
+
+struct OutfitSyncState {
+    std::uint8_t slot = 0;
+    std::uint32_t outfitSeq = 0;
+    std::uint32_t modelHash = 0;
+    std::vector<OutfitPieceWire> pieces;
 };
 
 struct DiscoveredHost {
@@ -269,6 +285,9 @@ bool DecodeTeleportEvent(const std::uint8_t* data, std::size_t size, std::uint32
 
 std::vector<std::uint8_t> EncodeAnimTransitionEvent(std::uint32_t sessionId, const AnimTransitionEvent& ev);
 bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, AnimTransitionEvent& out);
+
+std::vector<std::uint8_t> EncodeOutfitSync(std::uint32_t sessionId, const OutfitSyncState& outfit);
+bool DecodeOutfitSync(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, OutfitSyncState& out);
 
 Mode ParseMode(std::string_view value);
 const char* ModeKey(Mode mode);
@@ -362,6 +381,9 @@ public:
     // redundantly retransmitted twice to survive UDP packet loss without duplicates).
     void SendAnimTransition(std::uint64_t nowMs, const AnimTransitionEvent& ev);
 
+    // Broadcast a full worn-piece outfit snapshot (12-byte piece keys) reliably to all peers.
+    void SendOutfitSync(std::uint64_t nowMs, const OutfitSyncState& outfit);
+
     // Inspect peer roster, diagnostics, and interpolated state.
     const std::array<PeerInfo, kMaxPlayers>& Peers() const { return peers_; }
     const std::array<AnimSyncDiagnostics, kMaxPlayers>& AnimDiagnostics() const { return animDiag_; }
@@ -373,6 +395,7 @@ public:
     std::vector<DamageEvent> ConsumeDamageEvents();
     std::optional<WorldState> ConsumeWorldState();
     std::vector<AnimTransitionEvent> ConsumeAnimTransitions();
+    std::vector<OutfitSyncState> ConsumeOutfitSyncs();
 
     // LAN auto-discovery: broadcast a discovery probe on UDP `port` and poll responses.
     void StartLanScan(std::uint16_t port, std::uint64_t nowMs);
@@ -395,6 +418,7 @@ private:
     std::uint32_t txStateSeq_ = 0;
     std::uint32_t txEventSeq_ = 0;
     std::uint32_t txAnimSeq_ = 0;
+    std::uint32_t txOutfitSeq_ = 0;
     std::uint64_t lastStateSendMs_ = 0;
     std::uint64_t lastHeartbeatMs_ = 0;
     std::uint64_t lastWorldSendMs_ = 0;
@@ -410,6 +434,7 @@ private:
     std::array<PeerInterpolator, kMaxPlayers> interps_{};
     std::array<std::uint32_t, kMaxPlayers> lastEventSeq_{};
     std::array<std::uint32_t, kMaxPlayers> lastAnimEventSeq_{};
+    std::array<std::uint32_t, kMaxPlayers> lastOutfitSeq_{};
     std::array<AnimSyncDiagnostics, kMaxPlayers> animDiag_{};
 
     struct PendingAnimResend {
@@ -424,6 +449,7 @@ private:
     std::vector<DamageEvent> pendingDamage_;
     std::optional<WorldState> pendingWorld_;
     std::vector<AnimTransitionEvent> pendingAnimEvents_;
+    std::vector<OutfitSyncState> pendingOutfitSyncs_;
     std::vector<DiscoveredHost> discoveredHosts_;
     std::vector<std::string> cachedTailscalePeers_;
     std::uint64_t lastTailscaleRefreshMs_ = 0;

@@ -27,7 +27,9 @@ enum class Operation {
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
     ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut,
     P2PHost, P2PJoin, P2PDisconnect, P2PTeleportToHost, P2PToggleWorldSync, P2PScanLan, P2PJoinDiscovered,
-    P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard, P2PToggleGhost
+    P2PCopyInvite, P2PCycleInviteIp, P2PJoinClipboard, P2PToggleGhost,
+    P2PSyncP1Outfit, P2PToggleGhostOutfitSync, P2PWardrobePrev, P2PWardrobeNext, P2PWardrobeEquip,
+    P2PWardrobeRefresh, P2PWardrobeRemoveLast
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -138,6 +140,12 @@ struct View {
     std::vector<P2PPeerRow> p2pPeers;
     bool p2pLanScanning = false;
     bool p2pGhostActive = false;
+    bool p2pWardrobeReady = false;
+    bool p2pGhostAutoSyncOutfit = true;
+    std::string p2pOutfitStatus;
+    int p2pWardrobeCount = 0;
+    int p2pWardrobeIndex = 0;
+    std::uint32_t p2pWardrobeSelectedHash = 0;
     std::vector<P2PDiscoveredRow> p2pDiscovered;
     bool operator==(const View& other) const {
         return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
@@ -162,6 +170,12 @@ struct View {
             p2pHasMultipleIps == other.p2pHasMultipleIps && p2pLastError == other.p2pLastError &&
             p2pPeers == other.p2pPeers && p2pLanScanning == other.p2pLanScanning &&
             p2pGhostActive == other.p2pGhostActive &&
+            p2pWardrobeReady == other.p2pWardrobeReady &&
+            p2pGhostAutoSyncOutfit == other.p2pGhostAutoSyncOutfit &&
+            p2pOutfitStatus == other.p2pOutfitStatus &&
+            p2pWardrobeCount == other.p2pWardrobeCount &&
+            p2pWardrobeIndex == other.p2pWardrobeIndex &&
+            p2pWardrobeSelectedHash == other.p2pWardrobeSelectedHash &&
             p2pDiscovered == other.p2pDiscovered;
     }
 };
@@ -237,11 +251,50 @@ public:
                     .Hint("Warp your character to the host's current position");
             }
             if (view.p2pConnected && view.clones[0].state == SlotState::Active) {
-                auto& outfitPage = menu_->AddPage("P2 / Ghost Character & Outfit");
-                mp.Submenu("P2 / Ghost Character & Outfit", outfitPage)
-                    .Tag(view.clones[0].character, kStatus)
-                    .Hint("Change P2/Ghost character outfit & hair (build 1794606036 swaps full story/NPC models)");
-                outfitPage.Section("Current: " + view.clones[0].character);
+                auto& outfitPage = menu_->AddPage("P2 / Ghost Wardrobe & Outfit");
+                mp.Submenu("P2 / Ghost Wardrobe & Outfit", outfitPage)
+                    .Tag(view.p2pWardrobeReady ? (view.p2pOutfitStatus.empty() ? "Wardrobe" : view.p2pOutfitStatus)
+                                               : view.clones[0].character, kStatus)
+                    .Hint("Sync P1's exact hair/shirt/pants/shoes or equip wardrobe clothes directly on P2 / Ghost");
+                if (view.p2pWardrobeReady) {
+                    outfitPage.Section("Real Outfit & Hair Sync (" +
+                                       (view.p2pOutfitStatus.empty() ? std::string("Ready") : view.p2pOutfitStatus) + ")");
+                    Button(outfitPage, "Copy P1's Exact Outfit & Hair Now", {Operation::P2PSyncP1Outfit})
+                        .Tag("Sync", kTagOn)
+                        .Hint("Copies every worn piece (hair, shirt, pants, shoes, accessories) from P1 onto P2 / Ghost");
+                    if (view.p2pGhostActive) {
+                        Button(outfitPage, "Auto-Sync P1 Outfit to Ghost", {Operation::P2PToggleGhostOutfitSync})
+                            .Tag(view.p2pGhostAutoSyncOutfit ? "On" : "Off",
+                                 view.p2pGhostAutoSyncOutfit ? kTagOn : kTagMuted)
+                            .Hint("ON: Ghost automatically copies P1's clothes. OFF: Dress Ghost independently from Wardrobe");
+                    }
+                    outfitPage.Section("Change P2 / Ghost Clothes (Wardrobe)");
+                    if (view.p2pWardrobeCount > 0) {
+                        char itemLabel[96];
+                        std::snprintf(itemLabel, sizeof(itemLabel), "Equip Wardrobe Item #%d / %d",
+                                      view.p2pWardrobeIndex + 1, view.p2pWardrobeCount);
+                        char hashTag[24];
+                        std::snprintf(hashTag, sizeof(hashTag), "0x%08X", view.p2pWardrobeSelectedHash);
+                        Button(outfitPage, itemLabel, {Operation::P2PWardrobeEquip})
+                            .Tag(hashTag, kTagOn)
+                            .Hint("Equips the selected owned wardrobe clothing/hair piece directly onto P2 / Ghost");
+                        Button(outfitPage, "Next Wardrobe Item", {Operation::P2PWardrobeNext})
+                            .Hint("Cycle forward through your owned GTA VI wardrobe items compatible with P2's body");
+                        Button(outfitPage, "Previous Wardrobe Item", {Operation::P2PWardrobePrev})
+                            .Hint("Cycle backward through your owned GTA VI wardrobe items");
+                    } else {
+                        Button(outfitPage, "Load Owned Wardrobe Items", {Operation::P2PWardrobeRefresh})
+                            .Tag("Scan", kTagCreating)
+                            .Hint("Read all clothing & hair items from your GTA VI wardrobe for P2 / Ghost");
+                    }
+                    Button(outfitPage, "Remove Last Worn Piece from P2", {Operation::P2PWardrobeRemoveLast})
+                        .Hint("Takes off the most recently worn clothing layer on P2 / Ghost");
+                    if (view.p2pWardrobeCount > 0) {
+                        Button(outfitPage, "Refresh Wardrobe List", {Operation::P2PWardrobeRefresh})
+                            .Hint("Re-scan your inventory after buying new clothes at a store");
+                    }
+                }
+                outfitPage.Section("Character Model: " + view.clones[0].character);
                 Button(outfitPage, "Borrow Nearby NPC Outfit & Hair", {Operation::BorrowNearby, 0})
                     .Tag("Live", kTagOn)
                     .Hint("Copy a nearby pedestrian's full outfit & hairstyle onto P2 / Ghost");

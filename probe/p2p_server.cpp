@@ -183,6 +183,8 @@ struct PeerSlot {
     std::uint64_t lastSeenMs = 0;
     std::uint32_t lastEventSeq = 0;
     std::uint32_t lastAnimSeq = 0;
+    std::uint32_t lastOutfitSeq = 0;
+    std::vector<std::uint8_t> lastOutfitPacket;
 };
 
 class RelayServer {
@@ -390,6 +392,12 @@ private:
             if (isNew) {
                 log_line("JOIN: P" + std::to_string(slot + 1) + " '" + name + "' from " + endpoint_str(from) +
                          " (" + std::to_string(ConnectedCount()) + "/4)");
+                // Immediately forward every other connected player's latest outfit to the newcomer.
+                for (int i = 0; i < coop_p2p::kMaxPlayers; ++i) {
+                    if (i != slot && peers_[i].connected && !peers_[i].lastOutfitPacket.empty()) {
+                        SendTo(from, peers_[i].lastOutfitPacket.data(), peers_[i].lastOutfitPacket.size());
+                    }
+                }
             }
             return;
         }
@@ -442,6 +450,18 @@ private:
                 if (coop_p2p::DecodeAnimTransitionEvent(data, len, sid, ev) && ev.slot == senderSlot) {
                     if (ev.eventSeq > peers_[senderSlot].lastAnimSeq) {
                         peers_[senderSlot].lastAnimSeq = ev.eventSeq;
+                        Relay(data, len, senderSlot);
+                    }
+                }
+                break;
+            }
+            case coop_p2p::PacketType::OutfitSync: {
+                coop_p2p::OutfitSyncState st{};
+                std::uint32_t sid = 0;
+                if (coop_p2p::DecodeOutfitSync(data, len, sid, st) && st.slot == senderSlot) {
+                    if (st.outfitSeq > peers_[senderSlot].lastOutfitSeq) {
+                        peers_[senderSlot].lastOutfitSeq = st.outfitSeq;
+                        peers_[senderSlot].lastOutfitPacket.assign(data, data + len);
                         Relay(data, len, senderSlot);
                     }
                 }

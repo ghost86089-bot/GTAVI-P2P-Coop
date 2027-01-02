@@ -34,6 +34,10 @@ The registry packages omit the repository-level MIT texts. The notices below com
 
 The mod package uses an existing **Vodka-Continued 1.1.3** installation (or VODKA v0.7.3 for `v2.0.0`–`v2.1.0`). Game files, game assets, and separately supplied DirectX Agility SDK, SDL3, Visual C++ Redistributable, DLSS, Streamline, MFG-Unlocker, XeSS, and FSR binaries are outside this package. GTA VI and third-party trademarks are subject to their owners' rights.
 
+## ViceHook (GTA VI Build 1794606036 Metaped & Wardrobe Research)
+
+- **ViceHook** (`0x000NULL/vicehook`), copyright © 2026 Ethan Aldrich, under **MIT License**. `probe/coop_wardrobe.cpp` adapts ViceHook's verified GTA VI build 1.0.2.1 (`1794606036`) metaped appearance component layout, byte patterns (`entity_ref`, `metaped`, `metaped_remove_item`, `item_key`, `asset_resident`, `asset_request`, `local_inventory`), and piece-equip sequence (`_0x33E80177B03DA5B6`).
+
 ## Corresponding Source and changes
 
 For **v2.2.0** (December 2026), 4PlayersCoop ported host startup, shared input routing, vehicle camera/rumble mirroring, pause isolation, and scene camera reservation onto **Vodka-Continued 1.1.3** (`patches/vodka-continued-coop.patch`), keeping the verified ABI 1.8 ScriptHook VI core, plugin, and NativeDB from `v2.1.0`. The matching `4PlayersCoop-v2.2.0-Corresponding-Source.zip` contains the modified trees, patches, pinned FidelityFX shader inputs, vendored Cargo crates, and rebuild instructions in `BUILD.md`.

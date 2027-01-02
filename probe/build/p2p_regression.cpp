@@ -772,6 +772,72 @@ bool test_anim_transitions_and_interactions() {
     return true;
 }
 
+bool test_outfit_sync_wire_and_session() {
+    // 1. Wire roundtrip of 12-byte piece keys (simulating 38 worn clothing/hair pieces)
+    coop_p2p::OutfitSyncState tx{};
+    tx.slot = 0;
+    tx.outfitSeq = 7;
+    tx.modelHash = 0x12345678u;
+    for (int i = 0; i < 38; ++i) {
+        coop_p2p::OutfitPieceWire pw{};
+        pw.item = 0xA0000001u + static_cast<std::uint32_t>(i);
+        pw.category = 0xC0000001u + static_cast<std::uint32_t>(i % 12);
+        std::memcpy(pw.key.data(), &pw.item, 4);
+        pw.key[8] = 0x11;
+        pw.key[9] = 0x00;
+        pw.key[10] = 0x0F;
+        pw.key[11] = 0xFF;
+        tx.pieces.push_back(pw);
+    }
+    const auto wire = coop_p2p::EncodeOutfitSync(0xCAFEBABEu, tx);
+    coop_p2p::OutfitSyncState rx{};
+    std::uint32_t sid = 0;
+    if (!coop_p2p::DecodeOutfitSync(wire.data(), wire.size(), sid, rx)) return false;
+    if (sid != 0xCAFEBABEu || rx.slot != 0 || rx.outfitSeq != 7 || rx.modelHash != tx.modelHash) return false;
+    if (rx.pieces.size() != 38 || rx.pieces[0].item != tx.pieces[0].item || rx.pieces[37].key != tx.pieces[37].key) {
+        return false;
+    }
+
+    // 2. Live 2-player session relay + deduplication
+    coop_p2p::Session host, guest;
+    std::uint64_t now = 60000;
+    if (!host.StartHost(0, "HostOutfit", now)) return false;
+    const std::uint16_t port = host.BoundPort();
+    if (!guest.StartClient("127.0.0.1", port, "GuestOutfit", now)) return false;
+
+    coop_p2p::PlayerState stH{}, stG{};
+    for (int i = 0; i < 60 && !guest.IsConnected(); ++i) {
+        now += 25;
+        host.Poll(now, stH, 30);
+        guest.Poll(now, stG, 30);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (!guest.IsConnected()) return false;
+
+    host.SendOutfitSync(now, tx);
+    int receivedCount = 0;
+    std::size_t receivedPieces = 0;
+    for (int i = 0; i < 20; ++i) {
+        now += 35;
+        host.Poll(now, stH, 30);
+        guest.Poll(now, stG, 30);
+        for (const auto& os : guest.ConsumeOutfitSyncs()) {
+            ++receivedCount;
+            receivedPieces = os.pieces.size();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    guest.Stop();
+    host.Stop();
+
+    if (receivedCount != 1 || receivedPieces != 38) {
+        std::fprintf(stderr, "OutfitSync delivery mismatch: count=%d pieces=%zu\n", receivedCount, receivedPieces);
+        return false;
+    }
+    std::printf("  [PASS] OutfitSync wire roundtrip & 2-player reliable relay (38 pieces, deduplicated)\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -817,6 +883,10 @@ int main() {
     }
     if (!test_dedicated_server_four_players()) {
         std::fprintf(stderr, "FAIL: test_dedicated_server_four_players\n");
+        return 1;
+    }
+    if (!test_outfit_sync_wire_and_session()) {
+        std::fprintf(stderr, "FAIL: test_outfit_sync_wire_and_session\n");
         return 1;
     }
     std::printf("p2p_regression: ALL TESTS PASSED\n");

@@ -581,6 +581,50 @@ bool DecodeAnimTransitionEvent(const std::uint8_t* data, std::size_t size, std::
     return true;
 }
 
+std::vector<std::uint8_t> EncodeOutfitSync(std::uint32_t sessionId, const OutfitSyncState& outfit) {
+    const std::size_t count = std::min(outfit.pieces.size(), kMaxOutfitPieces);
+    Writer w;
+    w.buf.reserve(24 + count * 20);
+    w.header(PacketType::OutfitSync, sessionId);
+    w.u8(outfit.slot);
+    w.u32(outfit.outfitSeq);
+    w.u32(outfit.modelHash);
+    w.u8(static_cast<std::uint8_t>(count));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& p = outfit.pieces[i];
+        w.u32(p.item);
+        w.u32(p.category);
+        for (std::uint8_t b : p.key) w.u8(b);
+    }
+    return w.buf;
+}
+
+bool DecodeOutfitSync(const std::uint8_t* data, std::size_t size, std::uint32_t& sessionId, OutfitSyncState& out) {
+    Reader r{data, size, 0};
+    PacketType type{};
+    if (!r.header(type, sessionId) || type != PacketType::OutfitSync) return false;
+    OutfitSyncState st{};
+    std::uint8_t count = 0;
+    if (!r.u8(st.slot) || st.slot >= kMaxPlayers ||
+        !r.u32(st.outfitSeq) || !r.u32(st.modelHash) || !r.u8(count)) {
+        return false;
+    }
+    if (count > kMaxOutfitPieces) return false;
+    st.pieces.reserve(count);
+    for (std::uint8_t i = 0; i < count; ++i) {
+        OutfitPieceWire pw{};
+        if (!r.u32(pw.item) || !r.u32(pw.category)) return false;
+        for (std::uint8_t& b : pw.key) {
+            if (!r.u8(b)) return false;
+        }
+        if (pw.item != 0 && pw.key[11] == 0xFF) {
+            st.pieces.push_back(pw);
+        }
+    }
+    out = std::move(st);
+    return true;
+}
+
 Mode ParseMode(std::string_view value) {
     if (value == "host" || value == "HOST" || value == "Host") return Mode::Host;
     if (value == "join" || value == "JOIN" || value == "Join" ||
@@ -1057,6 +1101,7 @@ void Session::ResetState() {
         interps_[i].Reset();
         lastEventSeq_[i] = 0;
         lastAnimEventSeq_[i] = 0;
+        lastOutfitSeq_[i] = 0;
         animDiag_[i] = {};
         animDiag_[i].slot = static_cast<std::uint8_t>(i);
     }
@@ -1066,6 +1111,8 @@ void Session::ResetState() {
     pendingDamage_.clear();
     pendingWorld_.reset();
     pendingAnimEvents_.clear();
+    pendingOutfitSyncs_.clear();
+    txOutfitSeq_ = 0;
 }
 
 void Session::Log(const std::string& msg) const {
@@ -1406,6 +1453,17 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
                 }
                 break;
             }
+            case PacketType::OutfitSync: {
+                OutfitSyncState st{};
+                std::uint32_t sid = 0;
+                if (!DecodeOutfitSync(data, len, sid, st) || st.slot != senderSlot) return;
+                if (st.outfitSeq > lastOutfitSeq_[senderSlot]) {
+                    lastOutfitSeq_[senderSlot] = st.outfitSeq;
+                    pendingOutfitSyncs_.push_back(std::move(st));
+                    RelayToOthers(data, len, senderSlot);
+                }
+                break;
+            }
             case PacketType::ShotEvent: {
                 ShotEvent ev{};
                 std::uint32_t sid = 0;
@@ -1556,6 +1614,16 @@ void Session::HandlePacket(const std::uint8_t* data, std::size_t len, const void
                 ++animDiag_[ev.slot].transitionCount;
                 animDiag_[ev.slot].latencyMs = peers_[ev.slot].pingMs;
                 pendingAnimEvents_.push_back(ev);
+            }
+            break;
+        }
+        case PacketType::OutfitSync: {
+            OutfitSyncState st{};
+            std::uint32_t sid = 0;
+            if (!DecodeOutfitSync(data, len, sid, st) || st.slot == localSlot_) return;
+            if (st.outfitSeq > lastOutfitSeq_[st.slot]) {
+                lastOutfitSeq_[st.slot] = st.outfitSeq;
+                pendingOutfitSyncs_.push_back(std::move(st));
             }
             break;
         }
@@ -1811,6 +1879,29 @@ void Session::SendAnimTransition(std::uint64_t nowMs, const AnimTransitionEvent&
 std::vector<AnimTransitionEvent> Session::ConsumeAnimTransitions() {
     std::vector<AnimTransitionEvent> out;
     out.swap(pendingAnimEvents_);
+    return out;
+}
+
+void Session::SendOutfitSync(std::uint64_t nowMs, const OutfitSyncState& inputOutfit) {
+    if (!IsConnected() || inputOutfit.pieces.empty()) return;
+    OutfitSyncState st = inputOutfit;
+    st.slot = localSlot_;
+    st.outfitSeq = ++txOutfitSeq_;
+    const auto pkt = EncodeOutfitSync(sessionId_, st);
+    if (state_ == ConnectionState::Hosting) {
+        RelayToOthers(pkt.data(), pkt.size(), -1);
+    } else {
+        SendToHost(pkt.data(), pkt.size());
+    }
+    // Redundantly retransmit twice (75ms apart) so outfit packets survive UDP loss.
+    if (animResends_.size() < 24) {
+        animResends_.push_back({pkt, nowMs + 75, 2});
+    }
+}
+
+std::vector<OutfitSyncState> Session::ConsumeOutfitSyncs() {
+    std::vector<OutfitSyncState> out;
+    out.swap(pendingOutfitSyncs_);
     return out;
 }
 
