@@ -8384,34 +8384,37 @@ void run(void*) {
                                     c.lastRemoteInteraction = 0;
                                 }
 
-                                // 4. Exact GTA VI locomotion blend sync: feed P1's real GET_PED_DESIRED_MOVE_BLEND_RATIO
-                                // directly into SET_PED_DESIRED_MOVE_BLEND_RATIO + TASK_GO_TO_COORD_ANY_MEANS,
-                                // WITHOUT restarting the task on Walk<->Run<->Sprint or sliding via SET_ENTITY_VELOCITY!
+                                // 4. Exact GTA VI locomotion pace mapping (matching desired_walk_pace: Walk=1.0, Run=2.0, Sprint=3.0).
+                                // NOTE: On build 1794606036, GET_PED_DESIRED_MOVE_BLEND_RATIO(player) reports ~0.48 for Walk
+                                // and ~1.00 for Run, whereas TASK_GO_TO_COORD_ANY_MEANS takes 1.0=Walk, 2.0=Run, 3.0=Sprint!
+                                // Prioritizing real locomotion state + ground velocity ensures P2 actually RUNS and SPRINTS.
                                 const float vLen = std::hypot(targetVel.x, targetVel.y);
                                 float syncPace = 0.0f;
-                                if (rs.animState != coop_p2p::AnimState::Idle && rs.moveBlend > 0.12f) {
-                                    syncPace = std::clamp(rs.moveBlend, 0.45f, 3.0f);
-                                } else if (remoteSprinting) {
+                                if (remoteSprinting || rs.animState == coop_p2p::AnimState::Sprint || vLen >= 5.2f) {
                                     syncPace = 3.0f;
-                                } else if (remoteRunning) {
+                                } else if (remoteRunning || rs.animState == coop_p2p::AnimState::Run || vLen >= 2.6f) {
                                     syncPace = 2.0f;
-                                } else if (remoteWalking) {
+                                } else if (remoteWalking || rs.animState == coop_p2p::AnimState::Walk || vLen >= 0.35f) {
                                     syncPace = 1.0f;
+                                } else if (rs.animState != coop_p2p::AnimState::Idle && rs.moveBlend > 0.12f) {
+                                    syncPace = std::clamp(rs.moveBlend * 2.0f, 0.85f, 3.0f);
                                 }
 
                                 const bool remoteExplicitIdle = (rs.animState == coop_p2p::AnimState::Idle) && vLen < 0.22f;
                                 const bool moving = (!remoteExplicitIdle && (syncPace > 0.12f || vLen > 0.22f)) ||
                                                     (horizDist > 0.75f);
+                                float rawTargetPace = 0.0f;
                                 float taskPace = 0.0f;
                                 if (moving) {
-                                    taskPace = syncPace > 0.12f ? syncPace : (horizDist > 2.0f ? 2.5f : 1.1f);
-                                    // Smoothly blend pace (matching GTA VI local clone paceAlpha) so walk<->run<->sprint
-                                    // transitions are silky smooth and match P1's real locomotion animation.
-                                    const float paceAlpha = 1.0f - std::exp(-(taskPace > c.smoothedPace ? 14.0f : 18.0f) * dt);
+                                    rawTargetPace = syncPace > 0.12f ? syncPace : (horizDist > 2.5f ? 3.0f : (horizDist > 1.2f ? 2.0f : 1.0f));
+                                    // If falling behind while moving, promote pace naturally to Run/Sprint to close the gap.
+                                    if (!remoteExplicitIdle && horizDist > 2.5f && rawTargetPace < 3.0f) rawTargetPace = 3.0f;
+                                    else if (!remoteExplicitIdle && horizDist > 1.2f && rawTargetPace < 2.0f) rawTargetPace = 2.0f;
+                                    const float paceAlpha = 1.0f - std::exp(-(rawTargetPace > c.smoothedPace ? 16.0f : 18.0f) * dt);
                                     c.smoothedPace = c.remoteLocomotionActive
-                                        ? (c.smoothedPace + (taskPace - c.smoothedPace) * paceAlpha)
-                                        : taskPace;
-                                    taskPace = std::clamp(c.smoothedPace, 0.45f, 3.0f);
+                                        ? (c.smoothedPace + (rawTargetPace - c.smoothedPace) * paceAlpha)
+                                        : rawTargetPace;
+                                    taskPace = std::clamp(c.smoothedPace, 0.85f, 3.0f);
                                 } else {
                                     c.smoothedPace = 0.0f;
                                 }
@@ -8520,7 +8523,10 @@ void run(void*) {
                                     if (steerLen > 0.10f) {
                                         const float ux = steerX / steerLen;
                                         const float uy = steerY / steerLen;
-                                        const float projDist = remoteExplicitIdle ? std::min(horizDist, 4.5f) : 4.5f;
+                                        // Longer projection for Run (8m) and Sprint (12m) prevents GTA VI's navmesh
+                                        // arrival-braking zone from slowing P2 back down to a walk!
+                                        const float desiredProj = rawTargetPace >= 2.75f ? 12.0f : (rawTargetPace >= 1.75f ? 8.0f : 4.5f);
+                                        const float projDist = remoteExplicitIdle ? std::min(horizDist, desiredProj) : desiredProj;
                                         dest.x = cpos.x + ux * projDist;
                                         dest.y = cpos.y + uy * projDist;
                                         dest.z = targetPos.z;
@@ -8530,17 +8536,19 @@ void run(void*) {
                                     const float turnDelta = c.lastRemoteTaskHdgRad >= 0.0f
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
+                                    const bool paceTierChanged = std::fabs(rawTargetPace - c.lastRemoteTaskPace) > 0.35f;
                                     const bool needWalkRefresh = !c.remoteLocomotionActive || c.prevRemoteAiming ||
+                                        paceTierChanged ||
                                         turnDelta > 0.24f ||
-                                        (tNow - c.lastRemoteTaskMs >= 50 && (turnDelta > 0.12f || std::fabs(taskPace - c.lastRemoteTaskPace) > 0.55f)) ||
-                                        (tNow - c.lastRemoteTaskMs >= 340);
+                                        (tNow - c.lastRemoteTaskMs >= 50 && turnDelta > 0.12f) ||
+                                        (tNow - c.lastRemoteTaskMs >= 320);
 
                                     if (needWalkRefresh) {
                                         A::TASK_GO_TO_COORD_ANY_MEANS(
-                                            c.actor, dest, taskPace, Ref{}, false, 0, 0.0f);
+                                            c.actor, dest, rawTargetPace, Ref{}, false, 0, 0.0f);
                                         c.lastRemoteTaskMs = tNow;
                                         c.lastRemoteTaskHdgRad = moveDirHdg;
-                                        c.lastRemoteTaskPace = taskPace;
+                                        c.lastRemoteTaskPace = rawTargetPace;
                                         c.lastRemoteTaskDest = dest;
                                         c.remoteLocomotionActive = true;
                                     }
@@ -9379,6 +9387,4 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         g_keyboardRegistered = api->keyboard_register(&on_key, nullptr) == SHVI_OK;
     }
     api->log("story_probe: loaded (actor lifecycle, co-op ABI 1.8)");
-    if (g_demoEnabled) api->log("story_probe: main input transfer enabled for testing");
-    return api->script_register(SHVI_THIS_MODULE, run, nullptr);
-}
+... [truncated for diff preview]
