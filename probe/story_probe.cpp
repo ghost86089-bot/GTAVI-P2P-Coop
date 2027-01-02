@@ -9387,4 +9387,6 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         g_keyboardRegistered = api->keyboard_register(&on_key, nullptr) == SHVI_OK;
     }
     api->log("story_probe: loaded (actor lifecycle, co-op ABI 1.8)");
-... [truncated for diff preview]
+    if (g_demoEnabled) api->log("story_probe: main input transfer enabled for testing");
+    return api->script_register(SHVI_THIS_MODULE, run, nullptr);
+}
