@@ -449,6 +449,7 @@ struct CloneSlot {
     std::uint32_t lastAppliedAnimSeq = 0;
     std::uint32_t lastRemoteInteraction = 0;
     std::uint32_t lastRemoteWeapon = 0;
+    std::uint32_t lastRemoteCharHash = 0;
     std::uint32_t lastRemoteOutfit = 0;
     bool loggedRemoteAppearance = false;
     bool prevRemoteJumping = false;
@@ -5709,6 +5710,12 @@ void run(void*) {
                             replacement.arsenal = actor->arsenal;
                             replacement.lastEquippedWeapon = actor->lastEquippedWeapon;
                             replacement.weaponIdx = actor->weaponIdx;
+                            replacement.isRemotePeer = actor->isRemotePeer;
+                            replacement.remotePeerSlot = actor->remotePeerSlot;
+                            replacement.remoteSpawnSnapped = actor->remoteSpawnSnapped;
+                            replacement.lastRemoteCharHash = command->hash;
+                            replacement.lastRemoteOutfit = actor->lastRemoteOutfit;
+                            replacement.loggedRemoteAppearance = actor->loggedRemoteAppearance;
                             lock_clone_ai(existing, player, true);
                             clear_npc_behavior(existing);
                             teleport_ped_safe(existing, pos);
@@ -6270,6 +6277,12 @@ void run(void*) {
                     replacement.arsenal = actor->arsenal;
                     replacement.lastEquippedWeapon = actor->lastEquippedWeapon;
                     replacement.weaponIdx = actor->weaponIdx;
+                    replacement.isRemotePeer = actor->isRemotePeer;
+                    replacement.remotePeerSlot = actor->remotePeerSlot;
+                    replacement.remoteSpawnSnapped = actor->remoteSpawnSnapped;
+                    replacement.lastRemoteCharHash = it->persCharHash;
+                    replacement.lastRemoteOutfit = actor->lastRemoteOutfit;
+                    replacement.loggedRemoteAppearance = actor->loggedRemoteAppearance;
                     lock_clone_ai(ped, player, true);
                     clear_npc_behavior(ped);
                     if (it->hasSpawnPos) teleport_ped_safe(ped, it->spawnPos);
@@ -6357,6 +6370,12 @@ void run(void*) {
                     replacement.arsenal = actor->arsenal;
                     replacement.lastEquippedWeapon = actor->lastEquippedWeapon;
                     replacement.weaponIdx = actor->weaponIdx;
+                    replacement.isRemotePeer = actor->isRemotePeer;
+                    replacement.remotePeerSlot = actor->remotePeerSlot;
+                    replacement.remoteSpawnSnapped = actor->remoteSpawnSnapped;
+                    replacement.lastRemoteCharHash = it->persCharHash;
+                    replacement.lastRemoteOutfit = actor->lastRemoteOutfit;
+                    replacement.loggedRemoteAppearance = actor->loggedRemoteAppearance;
                     lock_clone_ai(confirmed, player, false);
                     if (hasClearTask) A::CLEAR_PED_TASKS(confirmed, true, true);
                     if (hasStand) A::TASK_STAND_STILL(confirmed, -1);
@@ -6616,8 +6635,13 @@ void run(void*) {
             }
             localState.charHash = resolvedCharHash;
             if (resolvedCharHash != 0 && hasGetOutfit) {
-                const auto outf = A::_GET_PERSCHAR_OUTFIT(resolvedCharHash);
-                if (dispatched()) localState.outfitHash = outf;
+                std::uint32_t outf = A::_GET_PERSCHAR_OUTFIT(resolvedCharHash);
+                if (!dispatched()) outf = 0;
+                if (outf == 0 && resolvedCharHash == kPersCharPlayerLucia) {
+                    const auto storyOutf = A::_GET_PERSCHAR_OUTFIT(kPersCharStoryLucia);
+                    if (dispatched() && storyOutf != 0) outf = storyOutf;
+                }
+                localState.outfitHash = outf;
             }
             if (hasForward) {
                 const Vec3 fwd = A::GET_ENTITY_FORWARD_VECTOR(player);
@@ -7700,25 +7724,90 @@ void run(void*) {
                             c.lastRemoteWeapon = rs.weaponHash;
                             A::SET_CURRENT_PED_WEAPON(c.actor, rs.weaponHash, true, 0, false, false, 4);
                         }
-                        // Sync outfit when remote peer uses a different persistent character than local player.
-                        // (Build 1794606036 has no per-ped component variation natives; _SET_PERSCHAR_OUTFIT is per-character.)
-                        if (hasSetOutfit && rs.outfitHash != 0 && rs.outfitHash != c.lastRemoteOutfit && rs.charHash != 0) {
-                            const std::uint32_t localCharHash = p2pLastLocalState.charHash;
-                            if (rs.charHash != localCharHash) {
-                                A::_SET_PERSCHAR_OUTFIT(rs.charHash, rs.outfitHash);
-                                c.lastRemoteOutfit = rs.outfitHash;
-                                char omsg[160];
-                                std::snprintf(omsg, sizeof(omsg), "multiplayer: synced %s outfit 0x%X (char 0x%X)",
-                                              coop_menu::slot_tag(c.slotId), rs.outfitHash, rs.charHash);
-                                api->log(omsg);
-                            } else {
-                                c.lastRemoteOutfit = rs.outfitHash;
-                                char omsg[180];
-                                std::snprintf(omsg, sizeof(omsg),
-                                              "multiplayer: %s shares local char 0x%X (outfit=0x%X); per-ped clothing variation natives unavailable in build 1794606036",
-                                              coop_menu::slot_tag(c.slotId), rs.charHash, rs.outfitHash);
-                                api->log(omsg);
+                        // Sync character & outfit without colliding with Player 1's own PERSCHAR slot:
+                        // When both players use Lucia (kPersCharPlayerLucia), route P2/Ghost onto the
+                        // independent Story Lucia PersChar (kPersCharStoryLucia = 0x2FE5AF54) via
+                        // _FORCE_SPAWN_PERSCHAR (with safe fallback to kModelPlayerLucia) so P2 gets
+                        // her own full story outfit & independent _SET_PERSCHAR_OUTFIT slot!
+                        const std::uint32_t localCharHash = p2pLastLocalState.charHash;
+                        const std::uint32_t effectiveCharHash =
+                            (rs.charHash == kPersCharPlayerLucia && localCharHash == kPersCharPlayerLucia)
+                                ? kPersCharStoryLucia
+                                : rs.charHash;
+
+                        if (effectiveCharHash != 0 && effectiveCharHash != c.lastRemoteCharHash && !inVeh && !cleaning(c.slotId)) {
+                            const bool swapPending = std::any_of(pendingSwaps.begin(), pendingSwaps.end(), [&](const PendingCharacterSwap& s) {
+                                return s.slotId == c.slotId;
+                            });
+                            if (!swapPending) {
+                                c.lastRemoteCharHash = effectiveCharHash;
+                                const Ref pc = hasPersChar ? resolve_perschar(effectiveCharHash) : Ref{};
+                                Ref existing{};
+                                bool persCharBusy = false;
+                                if (valid(pc)) {
+                                    existing = A::_GET_PERSCHAR_PED_INDEX(pc);
+                                    if (!dispatched()) {
+                                        persCharBusy = true;
+                                        existing = {};
+                                    } else if (valid(existing) && A::DOES_ENTITY_EXIST(existing)) {
+                                        persCharBusy = same(existing, player) || is_already_tracked(existing);
+                                    } else {
+                                        existing = {};
+                                    }
+                                }
+                                const std::uint64_t protModel = trainer::ModelOf(player);
+                                const std::uint64_t validModelKey = resolve_story_model_key(effectiveCharHash);
+                                const auto plan = plan_character_swap(effectiveCharHash, protModel, hasPersChar, hasDespawnPers,
+                                                                      pc, persCharBusy, validModelKey);
+                                // Only trigger automatic swap if it actually uses a distinct PersChar or a different model than currently spawned.
+                                const std::uint64_t curCloneModel = trainer::ModelOf(c.actor);
+                                if (plan && (plan->mode == CharacterSwapMode::PersChar ||
+                                             (plan->modelKey != 0 && plan->modelKey != curCloneModel))) {
+                                    const auto* skinDef = find_story_skin_def(effectiveCharHash);
+                                    const std::string chosenName = skinDef ? std::string(skinDef->name) : std::string("Story Character");
+                                    if (hasSetOutfit && rs.outfitHash != 0 && effectiveCharHash != localCharHash) {
+                                        A::_SET_PERSCHAR_OUTFIT(effectiveCharHash, rs.outfitHash);
+                                        c.lastRemoteOutfit = rs.outfitHash;
+                                    }
+                                    PendingCharacterSwap swap{};
+                                    swap.slotId = c.slotId;
+                                    swap.recipient = c.actor;
+                                    swap.persCharHash = effectiveCharHash;
+                                    swap.persChar = plan->persChar;
+                                    swap.modelKey = plan->modelKey;
+                                    swap.fallbackModelKey = plan->fallbackModelKey;
+                                    swap.name = chosenName;
+                                    swap.mode = plan->mode;
+                                    swap.startedAtMs = tNow;
+                                    swap.deadlineMs = tNow + kPersCharSpawnTimeoutMs;
+                                    swap.spawnPos = finite(targetPos) ? targetPos : cpos;
+                                    swap.hasSpawnPos = finite(swap.spawnPos);
+                                    if (swap.mode == CharacterSwapMode::PersChar) {
+                                        A::_FORCE_SPAWN_PERSCHAR(swap.persChar);
+                                        swap.persCharForced = dispatched();
+                                        if (swap.fallbackModelKey != 0) warm_model(swap.fallbackModelKey);
+                                    } else {
+                                        warm_model(swap.modelKey);
+                                    }
+                                    pendingSwaps.push_back(std::move(swap));
+                                    char smsg[192];
+                                    std::snprintf(smsg, sizeof(smsg),
+                                                  "multiplayer: auto-syncing %s character=%s (hash=0x%X outfit=0x%X mode=%s)",
+                                                  coop_menu::slot_tag(c.slotId), chosenName.c_str(), effectiveCharHash,
+                                                  rs.outfitHash, plan->mode == CharacterSwapMode::PersChar ? "perschar" : "model");
+                                    api->log(smsg);
+                                }
                             }
+                        }
+
+                        if (hasSetOutfit && rs.outfitHash != 0 && rs.outfitHash != c.lastRemoteOutfit &&
+                            effectiveCharHash != 0 && effectiveCharHash != localCharHash) {
+                            A::_SET_PERSCHAR_OUTFIT(effectiveCharHash, rs.outfitHash);
+                            c.lastRemoteOutfit = rs.outfitHash;
+                            char omsg[160];
+                            std::snprintf(omsg, sizeof(omsg), "multiplayer: synced %s outfit 0x%X (char 0x%X)",
+                                          coop_menu::slot_tag(c.slotId), rs.outfitHash, effectiveCharHash);
+                            api->log(omsg);
                         }
 
                         const bool remoteInVeh = (rs.flags & coop_p2p::PlayerFlags::kInVehicle) != 0;
