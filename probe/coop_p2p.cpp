@@ -904,6 +904,26 @@ bool ServerProcess::IsRunning() const {
 
 bool ServerProcess::Start(std::uint16_t port, std::string_view hostName, const std::string& searchDir, std::string& outError) {
     Stop();
+    // Gracefully shut down any orphaned p2p_server.exe still holding `port` from an earlier game session.
+    {
+        WSADATA wsa{};
+        const bool started = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        SOCKET tmp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (tmp != INVALID_SOCKET) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(port ? port : kDefaultPort);
+            Writer shut;
+            shut.header(PacketType::ServerShutdown, 0);
+            sendto(tmp, reinterpret_cast<const char*>(shut.buf.data()),
+                   static_cast<int>(shut.buf.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            closesocket(tmp);
+            Sleep(120);
+        }
+        if (started) WSACleanup();
+    }
     const std::string exe = find_server_exe(searchDir);
     if (exe.empty()) {
         outError = "p2p_server.exe not found";
