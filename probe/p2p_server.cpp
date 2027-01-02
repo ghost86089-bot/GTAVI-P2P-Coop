@@ -233,7 +233,7 @@ public:
 
     int Run() {
         std::uint64_t lastRosterMs = 0;
-        std::uint8_t buf[1024];
+        std::uint8_t buf[2048];
 
         while (running_) {
             fd_set readSet;

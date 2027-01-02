@@ -1685,7 +1685,7 @@ void Session::Poll(std::uint64_t nowMs, const PlayerState& localState, int tickH
     if (!impl_ || impl_->sock == INVALID_SOCKET || state_ == ConnectionState::Disconnected) return;
 
     // 1. Drain all available UDP datagrams.
-    std::uint8_t buf[512];
+    std::uint8_t buf[2048];
     for (int i = 0; i < 64; ++i) {
         sockaddr_in from{};
         int fromLen = sizeof(from);
