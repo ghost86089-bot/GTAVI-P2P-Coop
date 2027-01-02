@@ -1057,11 +1057,13 @@ struct CoopCamera {
             userPitchOffset = clampf(-gameplayRotRad.x - 0.20f, -0.30f, 0.55f);
         }
 
-        // San Andreas Co-Op style zoom & elevation curve, orbited by the protagonist's camera
+        // Third-person follow distance when focused on a single ped (Controlling P2),
+        // or San Andreas Co-Op zoom & elevation curve when framing multiple players.
+        const bool singleTarget = (positions.size() == 1);
         float effSpread = clampf(groupSpread, 0.0f, 24.0f);
-        float baseDist   = clampf(5.8f + effSpread * 1.45f, 5.8f, 34.0f);
-        float baseHeight = clampf(2.5f + effSpread * 0.72f, 2.5f, 19.5f);
-        float targetFov  = clampf(55.0f + effSpread * 0.45f, 55.0f, 68.0f);
+        float baseDist   = singleTarget ? 3.8f  : clampf(5.8f + effSpread * 1.45f, 5.8f, 34.0f);
+        float baseHeight = singleTarget ? 1.45f : clampf(2.5f + effSpread * 0.72f, 2.5f, 19.5f);
+        float targetFov  = singleTarget ? 54.0f : clampf(55.0f + effSpread * 0.45f, 55.0f, 68.0f);
 
         float targetRadius = std::hypot(baseDist, baseHeight);
         float basePitch    = std::atan2(baseHeight, baseDist);
@@ -4193,6 +4195,7 @@ void run(void*) {
     coop_p2p::Session p2pGhostSession;
     bool p2pGhostActive = false;
     bool p2pControlP2 = false;
+    bool p2pControlP2CamPrev = false;
     bool p2pPrevF9Down = false;
     bool p2pGhostAutoSyncOutfit = true;
     coop_p2p::AnimState p2pGhostPrevAnim = coop_p2p::AnimState::Idle;
@@ -7681,6 +7684,27 @@ void run(void*) {
             release_coop_view();
         }
         chasePublished = chaseView.has_value();
+        // Swap camera onto P2 / Ghost whenever "Control P2 / Ghost" is active, and release back to P1 when turned off.
+        if (p2pControlP2 != p2pControlP2CamPrev) {
+            p2pControlP2CamPrev = p2pControlP2;
+            if (p2pControlP2 && coopCam.supported) {
+                coopCam.set_selected(true);
+                coopCam.hasPose = false;
+                coopCam.nextAttemptMs = 0;
+            } else if (!p2pControlP2) {
+                coopCam.set_selected(false);
+            }
+        }
+        std::vector<Vec3> camPositions = groupPositions;
+        if (p2pControlP2) {
+            for (std::size_t i = 0; i < clones.size(); ++i) {
+                if (clones[i].slotId == 0 && finite(clonePositions[i])) {
+                    camPositions = {clonePositions[i]};
+                    break;
+                }
+            }
+        }
+
         if (useDynamicCamera && !coopCam.active && tNow >= coopCam.nextAttemptMs) {
             if (coopCam.hasPose) {
                 coopCam.resume();
@@ -7688,7 +7712,7 @@ void run(void*) {
                 const Vec3 gcam = A::GET_GAMEPLAY_CAM_COORD();
                 if (finite(gcam)) {
                     const Vec3 grot = hasCamRot ? A::GET_GAMEPLAY_CAM_ROT(2) : Vec3{};
-                    coopCam.enable(groupPositions, gcam, hasCamFov ? A::GET_GAMEPLAY_CAM_FOV() : 56.0f,
+                    coopCam.enable(camPositions, gcam, hasCamFov ? A::GET_GAMEPLAY_CAM_FOV() : 56.0f,
                                    hasCamRot && finite(grot), grot);
                 }
             }
@@ -7718,7 +7742,7 @@ void run(void*) {
             const bool followGameplayOrbit = gameplayView && !cinematicView && hasCamRot && !suppressOrbit;
             const Vec3 grot = followGameplayOrbit ? A::GET_GAMEPLAY_CAM_ROT(2) : Vec3{};
             const bool lookingBehind = followGameplayOrbit && hasLookBehind && A::IS_GAMEPLAY_CAM_LOOKING_BEHIND();
-            coopCam.update(groupPositions, dt, followGameplayOrbit && finite(grot), grot, lookingBehind);
+            coopCam.update(camPositions, dt, followGameplayOrbit && finite(grot), grot, lookingBehind);
             if (!wasRendering && coopCam.renderConfirmed) {
                 update_hud_ready(clones, true, winmmPads);
             }
