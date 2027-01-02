@@ -4198,8 +4198,7 @@ void run(void*) {
     coop_wardrobe::Init([api](const char* msg) { api->log(msg); });
     const auto equipPieceNative = [hasEquipPieceNative](coop_wardrobe::PedRef ped, std::uint64_t lo, std::uint64_t hi) -> bool {
         if (!hasEquipPieceNative) return false;
-        Ref r{ped.lo, ped.hi};
-        return shvi::invoke<bool>(shvi::sdk::EngineHash("_0x33E80177B03DA5B6"), r, lo, hi, std::uint64_t{1});
+        return shvi::invoke<bool>(shvi::sdk::EngineHash("_0x33E80177B03DA5B6"), ped.lo, ped.hi, lo, hi, std::uint64_t{1});
     };
     const auto wardrobeLog = [api](const char* msg) { api->log(msg); };
     std::uint64_t p2pLocalOutfitFp = 0;
