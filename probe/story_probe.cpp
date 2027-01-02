@@ -8039,7 +8039,7 @@ void run(void*) {
                 }
                 if (p2pControlP2 && hasDisableControl) {
                     // Hold P1 still while keeping camera look free so you can watch P2 move & animate.
-                    static constexpr std::uint32_t kP1FreezeControls[] = {
+                    static const std::uint32_t kP1FreezeControls[] = {
                         0xF84FA74Fu, // INPUT_AIM
                         0x07CE1E61u, // INPUT_ATTACK
                         0x406ADFAEu, // INPUT_ACCURATE_AIM
