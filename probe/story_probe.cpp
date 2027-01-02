@@ -4094,8 +4094,12 @@ bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::u
     if (!clone.wasMoving || clone.lastTaskHdgRad < 0.0f) return true;
     const auto elapsed = now - clone.lastWalkTaskMs;
     const float turn = angle_diff_rad(heading, clone.lastTaskHdgRad);
-    return turn > 0.22f || (elapsed >= 35 && (turn > 0.10f ||
-        std::fabs(pace - clone.lastWalkPace) > 0.25f)) || elapsed >= 340;
+    // Do NOT restart TASK_GO_TO_COORD_ANY_MEANS every 340ms while running/sprinting straight:
+    // GTA VI needs an uninterrupted locomotion task + far enough goal (10-16m) to accelerate
+    // into the full steady-state run/sprint animation cycle!
+    const std::uint64_t maxHoldMs = pace >= 1.75f ? 900 : 340;
+    return turn > 0.24f || (elapsed >= 45 && (turn > 0.12f ||
+        std::fabs(pace - clone.lastWalkPace) > 0.35f)) || elapsed >= maxHoldMs;
 }
 
 Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx) {
@@ -4337,6 +4341,7 @@ void run(void*) {
     const bool hasCoordsNoOff   = has("SET_ENTITY_COORDS_NO_OFFSET");
     const bool hasDesHeading    = has("SET_PED_DESIRED_HEADING");
     const bool hasDesBlend      = has("SET_PED_DESIRED_MOVE_BLEND_RATIO");
+    const bool hasMaxBlend      = has("SET_PED_MAX_MOVE_BLEND_RATIO");
     const bool hasMoveRate      = has("SET_PED_MOVE_RATE_OVERRIDE");
     const bool hasBlockAI       = has("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS");
     const bool hasKeepTask      = has("SET_PED_KEEP_TASK");
@@ -8523,9 +8528,9 @@ void run(void*) {
                                     if (steerLen > 0.10f) {
                                         const float ux = steerX / steerLen;
                                         const float uy = steerY / steerLen;
-                                        // Longer projection for Run (8m) and Sprint (12m) prevents GTA VI's navmesh
-                                        // arrival-braking zone from slowing P2 back down to a walk!
-                                        const float desiredProj = rawTargetPace >= 2.75f ? 12.0f : (rawTargetPace >= 1.75f ? 8.0f : 4.5f);
+                                        // Project 10m (Run) / 16m (Sprint) ahead so GTA VI's navmesh arrival braking
+                                        // never slows P2 down from a full run/sprint into a jog/walk!
+                                        const float desiredProj = rawTargetPace >= 2.75f ? 16.0f : (rawTargetPace >= 1.75f ? 10.0f : 4.5f);
                                         const float projDist = remoteExplicitIdle ? std::min(horizDist, desiredProj) : desiredProj;
                                         dest.x = cpos.x + ux * projDist;
                                         dest.y = cpos.y + uy * projDist;
@@ -8537,12 +8542,14 @@ void run(void*) {
                                         ? std::fabs(coop_p2p::WrapHeadingDeltaRad(moveDirHdg - c.lastRemoteTaskHdgRad))
                                         : 3.14f;
                                     const bool paceTierChanged = std::fabs(rawTargetPace - c.lastRemoteTaskPace) > 0.35f;
+                                    const std::uint64_t remoteMaxHoldMs = rawTargetPace >= 1.75f ? 900 : 340;
                                     const bool needWalkRefresh = !c.remoteLocomotionActive || c.prevRemoteAiming ||
                                         paceTierChanged ||
                                         turnDelta > 0.24f ||
                                         (tNow - c.lastRemoteTaskMs >= 50 && turnDelta > 0.12f) ||
-                                        (tNow - c.lastRemoteTaskMs >= 320);
+                                        (tNow - c.lastRemoteTaskMs >= remoteMaxHoldMs);
 
+                                    if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, 3.0f);
                                     if (needWalkRefresh) {
                                         A::TASK_GO_TO_COORD_ANY_MEANS(
                                             c.actor, dest, rawTargetPace, Ref{}, false, 0, 0.0f);
@@ -9248,10 +9255,12 @@ void run(void*) {
                     : targetPace;
 
                 if (mode == MoveMode::Anim && hasWalkTask) {
+                    if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, 3.0f);
                     if (refresh_walk_task(c, heading, targetPace, tNow)) {
-                        // Keep the navmesh target close (4.5 m) so it stays on the local navmesh
-                        // near walls/curbs/vehicles instead of projecting inside obstacles.
-                        const Vec3 dest{cpos.x + dx * 4.5f, cpos.y + dy * 4.5f, cpos.z};
+                        // Use 10m (Run) / 16m (Sprint) ahead so GTA VI's navmesh arrival braking
+                        // never slows P2 down from full running/sprinting into a jog!
+                        const float lookahead = targetPace >= 2.75f ? 16.0f : (targetPace >= 1.75f ? 10.0f : 4.5f);
+                        const Vec3 dest{cpos.x + dx * lookahead, cpos.y + dy * lookahead, cpos.z};
                         const bool reverse = c.wasMoving && c.lastTaskHdgRad >= 0.0f &&
                             angle_diff_rad(heading, c.lastTaskHdgRad) > 1.2f;
                         if (reverse && hasStraightWalkTask) {
