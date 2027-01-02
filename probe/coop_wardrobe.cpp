@@ -1,4 +1,4 @@
-// GTA VI build 1794606036 real per-ped clothing, hair & wardrobe engine bridge.
+// GTA VI build 1794606036 real per-ped clothing, hair, piercings, tattoos & wardrobe engine bridge.
 // Patterns and metaped layout verified against build 1.0.2.1 (PE timestamp 1794606036),
 // adapted from MIT-licensed ViceHook (0x000NULL/vicehook, Copyright (c) 2026 Ethan Aldrich).
 
@@ -25,11 +25,13 @@ constexpr std::uint32_t kGta6Timestamp = 1794606036u;
 // Verified build 1.0.2.1 (1794606036) RVAs — checked in O(1) before falling back to .text scan.
 constexpr std::uint64_t kRvaEntityRef          = 0x526E340ull;
 constexpr std::uint64_t kRvaMetaped            = 0x0FE83B0ull;
+constexpr std::uint64_t kRvaMetapedRemove      = 0x27AB720ull;
 constexpr std::uint64_t kRvaMetapedRemoveItem  = 0x19E50C0ull;
 constexpr std::uint64_t kRvaItemKey            = 0x1A67930ull;
 constexpr std::uint64_t kRvaAssetResident      = 0x19E4DD0ull;
 constexpr std::uint64_t kRvaAssetRequest       = 0x07A0E80ull;
 constexpr std::uint64_t kRvaLocalInventory     = 0x2EDE700ull;
+constexpr std::uint64_t kRvaOutfitRequest      = 0x27993D0ull;
 
 // Metaped appearance component offsets (build 1.0.2.1).
 constexpr std::uint32_t kEcsOff      = 0x9C;
@@ -39,7 +41,7 @@ constexpr std::uint32_t kEntrySize   = 0x28;
 constexpr std::uint32_t kItemOff     = 0x50;
 constexpr std::uint32_t kCatOff      = 0x54;
 constexpr std::uint32_t kRecordOff   = 0x08;
-constexpr std::uint32_t kRecordScan  = 0x20;
+constexpr std::uint32_t kRecordScan  = 0x40;
 constexpr std::uint32_t kModelOff    = 0x20;
 constexpr std::uint32_t kGenderOff   = 0x264;
 constexpr std::uint32_t kGenderOther = 0xF6A70676u;
@@ -53,17 +55,25 @@ struct Delegate {
 };
 static_assert(sizeof(Delegate) == 32);
 
+struct CategorySlice {
+    const std::uint32_t* categories;
+    std::uint32_t count;
+    std::uint32_t reserved;
+};
+
 struct ResolvedAddrs {
     bool initialized = false;
     std::uint8_t* imageBase = nullptr;
     std::uint64_t imageSize = 0;
     std::uint8_t* entityRef = nullptr;
     std::uint8_t* metaped = nullptr;
+    std::uint8_t* metapedRemove = nullptr;
     std::uint8_t* metapedRemoveItem = nullptr;
     std::uint8_t* itemKey = nullptr;
     std::uint8_t* assetResident = nullptr;
     std::uint8_t* assetRequest = nullptr;
     std::uint8_t* localInventory = nullptr;
+    std::uint8_t* outfitRequest = nullptr;
 };
 
 ResolvedAddrs g_addrs{};
@@ -203,7 +213,6 @@ std::uint8_t* ResolvePattern(std::uint8_t* base, std::uint64_t imageSize, std::u
     const BytePattern pat = ParsePattern(hex);
     if (pat.len == 0) return nullptr;
 
-    // Fast path: verify exact known RVA for build 1794606036.
     if (knownRva + pat.len <= imageSize) {
         std::uint8_t* candidate = base + knownRva;
         if (MatchAtGuarded(candidate, &pat)) {
@@ -211,7 +220,6 @@ std::uint8_t* ResolvePattern(std::uint8_t* base, std::uint64_t imageSize, std::u
         }
     }
 
-    // Fallback: scan executable PE sections.
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     const auto* sec = IMAGE_FIRST_SECTION(nt);
@@ -227,7 +235,7 @@ std::uint8_t* ResolvePattern(std::uint8_t* base, std::uint64_t imageSize, std::u
     return nullptr;
 }
 
-// ---- SEH-guarded low-level engine helpers (plain data only, no C++ unwindable objects) ----
+// ---- SEH-guarded low-level engine helpers (plain data only) ----
 
 bool LookOfGuarded(PedRef ped, std::uint64_t* outObj, std::uint32_t* outEcs, std::uint64_t* outMeta) {
     *outObj = 0;
@@ -357,11 +365,34 @@ int AssetRequestGuarded(const std::uint8_t key12[12]) {
     }
 }
 
+int OutfitRequestGuarded(std::uint32_t collection) {
+    if (!g_addrs.outfitRequest || !collection || collection == 0xFFFFFFFFu) return -1;
+    alignas(32) static const std::uint8_t none[32]{};
+    __try {
+        using Fn = bool (*)(std::uint32_t, std::uint8_t, const void*, const void*);
+        return reinterpret_cast<Fn>(g_addrs.outfitRequest)(collection, 6u, none, none) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 bool RemoveItemGuarded(std::uint32_t ecs, std::uint32_t item) {
     if (!g_addrs.metapedRemoveItem || !ecs || !item) return false;
     __try {
         using Fn = void (*)(std::uint32_t, std::uint32_t, std::uint32_t);
         reinterpret_cast<Fn>(g_addrs.metapedRemoveItem)(ecs, item, 0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool RemoveCategoriesGuarded(std::uint64_t pedObj, const std::uint32_t* cats, std::uint32_t count) {
+    if (!g_addrs.metapedRemove || !pedObj || !cats || count == 0 || count > 64) return false;
+    CategorySlice slice{cats, count, 0u};
+    __try {
+        using Fn = void (*)(std::uint64_t, const CategorySlice*, void*, std::uint8_t);
+        reinterpret_cast<Fn>(g_addrs.metapedRemove)(pedObj, &slice, nullptr, 0x1Du);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -402,6 +433,10 @@ bool IsValidPieceKey(const std::array<std::uint8_t, 12>& k) {
     return item != 0 && k[11] == 0xFF;
 }
 
+bool ValidCollection(std::uint32_t c) {
+    return c != 0 && c != 0xFFFFFFFFu;
+}
+
 } // namespace
 
 bool Init(const LogFn& log) {
@@ -421,6 +456,8 @@ bool Init(const LogFn& log) {
         "56 48 83 EC 20 E8 ? ? ? ? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16 82 94 48 89 F1 FF 50 08 84 C0 74 09 48 89 F0");
     g_addrs.metaped = ResolvePattern(base, size, kRvaMetaped,
         "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 34 81 E1 FF FF 01 00 0F AF 0D ? ? ? ? 48 8B 05 ? ? ? ? 83 C1 07 0F B7 04 48 48 3D FF FF 00 00 74 11 48 8B 0D ? ? ? ? 48 0F AF 41 78 48 03 41 70 C3 31 C0 C3 CC CC CC CC CC CC CC CC CC CC CC 56");
+    g_addrs.metapedRemove = ResolvePattern(base, size, kRvaMetapedRemove,
+        "41 56 56 57 55 53 48 83 EC 30 48 85 C9 74 48 83 7A 08 00 48 89 D7 74 3F 8B A9 9C 00 00 00");
     g_addrs.metapedRemoveItem = ResolvePattern(base, size, kRvaMetapedRemoveItem,
         "56 57 55 53 48 83 EC 28 44 89 C3 89 D6 89 CD E8 ? ? ? ? 48 85 C0 74 23 89 E9 48 89 C7");
     g_addrs.itemKey = ResolvePattern(base, size, kRvaItemKey,
@@ -431,12 +468,15 @@ bool Init(const LogFn& log) {
         "56 57 48 83 EC 78 4C 89 C8 4C 8B 8C 24 B8 00 00 00 48 89 CF 48 8B 8C 24 B0 00 00 00 48 89 D6 48 8D 54 24 50 C4 C1 7C 10 01");
     g_addrs.localInventory = ResolvePattern(base, size, kRvaLocalInventory,
         "48 8B 05 ? ? ? ? 48 85 C0 74 0B 8B 88 9C 00 00 00 E9 ? ? ? ? 31 C0 C3 CC CC CC CC CC CC 41 57 41 56 56 57 53 48 83 EC 20 0F B6 42 30");
+    g_addrs.outfitRequest = ResolvePattern(base, size, kRvaOutfitRequest,
+        "41 56 56 57 53 48 81 EC 98 00 00 00 89 CE 48 8D 0D ? ? ? ? 4D 89 CE 4C 89 C7 89 D3 E8 ? ? ? ? 89 F1 E8 ? ? ? ? 48 85 C0 74 ? 80 78 7B 01");
 
     if (log) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-                      "wardrobe: init build=1794606036 read=%d equip=%d remove=%d wardrobe=%d",
-                      CanReadWorn() ? 1 : 0, CanEquip() ? 1 : 0, CanRemove() ? 1 : 0, CanReadWardrobe() ? 1 : 0);
+                      "wardrobe: init build=1794606036 read=%d equip=%d remove=%d wardrobe=%d fullClone=%d",
+                      CanReadWorn() ? 1 : 0, CanEquip() ? 1 : 0, CanRemove() ? 1 : 0,
+                      CanReadWardrobe() ? 1 : 0, CanCloneFullAppearance() ? 1 : 0);
         log(buf);
     }
     return CanEquip();
@@ -447,6 +487,7 @@ bool CanReadWorn() { return g_addrs.entityRef && g_addrs.metaped && g_addrs.item
 bool CanEquip() { return g_addrs.entityRef && g_addrs.metaped && g_addrs.assetResident && g_addrs.assetRequest; }
 bool CanRemove() { return g_addrs.entityRef && g_addrs.metaped && g_addrs.metapedRemoveItem; }
 bool CanReadWardrobe() { return g_addrs.localInventory && g_addrs.entityRef && g_addrs.itemKey; }
+bool CanCloneFullAppearance() { return g_addrs.outfitRequest != nullptr; }
 
 bool ReadWornKeys(PedRef ped, std::vector<WornKey>& out) {
     out.clear();
@@ -522,6 +563,101 @@ bool ReadWardrobeForPed(PedRef targetPed, std::vector<WardrobeEntry>& out) {
     return !out.empty();
 }
 
+// ---- Non-blocking AppearanceCloner (copies 100% of hair, hair dye, piercings, tattoos & clothes) ----
+
+void AppearanceCloner::Cancel(const OutfitCollectionNatives& natives) {
+    if (active_ && ValidCollection(collection_) && natives.releaseCollection) {
+        natives.releaseCollection(collection_);
+    }
+    active_ = false;
+    asked_ = false;
+    collection_ = 0;
+    reqLo_ = 0;
+    reqHi_ = 0;
+}
+
+bool AppearanceCloner::StartClone(PedRef srcPed, std::uint64_t nowMs,
+                                  const OutfitCollectionNatives& natives, const LogFn& log) {
+    if (!CanCloneFullAppearance() || (srcPed.lo == 0 && srcPed.hi == 0)) return false;
+    if (!natives.requestCollection || !natives.copyPedToCollection || !natives.collectionAppearance ||
+        !natives.requestLoaded || !natives.applyFull || !natives.releaseCollection) {
+        return false;
+    }
+
+    Cancel(natives);
+
+    const std::uint32_t col = natives.requestCollection();
+    if (!ValidCollection(col)) {
+        lastStatus_ = "No outfit slot";
+        if (log) log("wardrobe: AppearanceCloner failed: game gave no outfit collection");
+        return false;
+    }
+    if (!natives.copyPedToCollection(srcPed, col)) {
+        natives.releaseCollection(col);
+        lastStatus_ = "Copy failed";
+        if (log) log("wardrobe: AppearanceCloner failed: CopyPedToCollection returned false");
+        return false;
+    }
+
+    const int reqRes = OutfitRequestGuarded(col);
+    if (reqRes < 0) {
+        natives.releaseCollection(col);
+        lastStatus_ = "Request fault";
+        if (log) log("wardrobe: AppearanceCloner failed: outfit_request faulted");
+        return false;
+    }
+
+    const PedRef app = natives.collectionAppearance(col);
+    collection_ = col;
+    reqLo_ = app.lo;
+    reqHi_ = app.hi & 0xFFFFFFFFull;
+    asked_ = (reqRes > 0);
+    startedMs_ = nowMs;
+    active_ = true;
+    lastStatus_ = "Cloning look...";
+    if (log) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "wardrobe: AppearanceCloner started col=0x%08X asked=%d", col, asked_ ? 1 : 0);
+        log(buf);
+    }
+    return true;
+}
+
+void AppearanceCloner::Tick(PedRef dstPed, std::uint64_t nowMs,
+                            const OutfitCollectionNatives& natives, const LogFn& log) {
+    if (!active_) return;
+    if (dstPed.lo == 0 && dstPed.hi == 0) {
+        Cancel(natives);
+        return;
+    }
+
+    const bool loaded = natives.requestLoaded(reqLo_, reqHi_);
+    if (!loaded) {
+        const std::uint64_t timeoutMs = asked_ ? 5000 : 1200;
+        if (nowMs - startedMs_ >= timeoutMs) {
+            if (log) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "wardrobe: AppearanceCloner timeout col=0x%08X", collection_);
+                log(buf);
+            }
+            lastStatus_ = "Clone timeout";
+            Cancel(natives);
+        }
+        return;
+    }
+
+    const bool applied = natives.applyFull(dstPed, reqLo_, reqHi_);
+    if (log) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "wardrobe: AppearanceCloner applied=%d col=0x%08X (hair, piercings, tattoos & clothes)",
+                      applied ? 1 : 0, collection_);
+        log(buf);
+    }
+    lastStatus_ = applied ? "Full Look Synced" : "Apply failed";
+    Cancel(natives);
+}
+
 // ---- Non-blocking per-frame OutfitApplier ----
 
 void OutfitApplier::Clear() {
@@ -530,6 +666,7 @@ void OutfitApplier::Clear() {
     desiredFull_.clear();
     hasPendingFullDiff_ = false;
     fullSyncMode_ = false;
+    removeCooldownUntilMs_ = 0;
     completedInBatch_ = 0;
     failedInBatch_ = 0;
 }
@@ -552,19 +689,14 @@ void OutfitApplier::QueueSingleEquip(const std::array<std::uint8_t, 12>& key, st
     std::memcpy(&item, key.data(), 4);
     fullSyncMode_ = false;
     hasPendingFullDiff_ = false;
-    for (auto& e : equips_) {
-        if (e.item == item) {
-            e.key = key;
-            e.equipped = false;
-            e.startedMs = nowMs;
-            return;
-        }
-    }
+    equips_.clear();
     PendingEquip pe{};
     pe.item = item;
     pe.key = key;
+    pe.isSingleWardrobe = true;
     pe.startedMs = nowMs;
     equips_.push_back(pe);
+    lastEvent_ = "Loading...";
 }
 
 void OutfitApplier::QueueSingleRemove(std::uint32_t itemHash, std::uint64_t nowMs) {
@@ -575,6 +707,7 @@ void OutfitApplier::QueueSingleRemove(std::uint32_t itemHash, std::uint64_t nowM
     if (std::find(removes_.begin(), removes_.end(), itemHash) == removes_.end()) {
         removes_.push_back(itemHash);
     }
+    lastEvent_ = "Removing...";
 }
 
 void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& equipFn, const LogFn& log) {
@@ -604,25 +737,37 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
         failedInBatch_ = 0;
 
         std::unordered_set<std::uint32_t> desiredItems;
+        std::unordered_set<std::uint32_t> desiredCats;
         desiredItems.reserve(desiredFull_.size());
         for (const auto& d : desiredFull_) {
             desiredItems.insert(d.item);
+            if (d.category != 0) desiredCats.insert(d.category);
             if (currentItems.find(d.item) == currentItems.end()) {
                 PendingEquip pe{};
                 pe.item = d.item;
+                pe.category = d.category;
                 pe.key = d.key;
                 pe.startedMs = nowMs;
                 equips_.push_back(pe);
             }
         }
 
-        // Remove extra pieces the target ped wears that are NOT in the desired outfit,
-        // only when desired is a full outfit (>= 5 pieces) so we never strip a ped bare by accident.
+        // Remove conflicting or extra pieces before equipping new hair/piercings/tattoos/clothes.
         if (CanRemove() && desiredFull_.size() >= 5) {
+            std::vector<std::uint32_t> catsToClear;
             for (const auto& c : current) {
-                if (c.item != 0 && c.hasKey && desiredItems.find(c.item) == desiredItems.end()) {
-                    removes_.push_back(c.item);
+                if (c.item != 0 && desiredItems.find(c.item) == desiredItems.end()) {
+                    if (c.hasKey) removes_.push_back(c.item);
+                    if (c.category != 0 && desiredCats.find(c.category) != desiredCats.end() &&
+                        std::find(catsToClear.begin(), catsToClear.end(), c.category) == catsToClear.end()) {
+                        catsToClear.push_back(c.category);
+                    }
                 }
+            }
+            if (!catsToClear.empty() && g_addrs.metapedRemove) {
+                const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(catsToClear.size(), 64));
+                RemoveCategoriesGuarded(obj, catsToClear.data(), n);
+                removeCooldownUntilMs_ = nowMs + 80; // Wait ~5 frames for metaped rebuild before equipping
             }
         }
 
@@ -635,7 +780,7 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
         }
     }
 
-    // 2. Process up to 3 piece removals per frame (instant, non-blocking).
+    // 2. Process up to 3 piece removals per frame.
     if (CanRemove() && !removes_.empty()) {
         int doneThisFrame = 0;
         while (!removes_.empty() && doneThisFrame < 3) {
@@ -644,9 +789,15 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
             if (currentItems.find(item) != currentItems.end()) {
                 RemoveItemGuarded(ecs, item);
                 ++doneThisFrame;
+                lastEvent_ = "Removed";
             }
         }
+        if (doneThisFrame > 0) {
+            removeCooldownUntilMs_ = nowMs + 50;
+        }
     }
+
+    if (nowMs < removeCooldownUntilMs_) return;
 
     // 3. Stream assets in parallel and equip pieces as soon as they become resident.
     constexpr std::uint64_t kLoadTimeoutMs = 6000;
@@ -656,21 +807,41 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
     for (auto it = equips_.begin(); it != equips_.end();) {
         auto& pe = *it;
 
-        // Already worn -> done!
         if (currentItems.find(pe.item) != currentItems.end()) {
             ++completedInBatch_;
+            if (pe.isSingleWardrobe) {
+                lastEvent_ = pe.attempts > 0 ? "Equipped!" : "Already worn";
+                if (log) {
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), "wardrobe: item 0x%08X %s on P2",
+                                  pe.item, pe.attempts > 0 ? "EQUIPPED" : "already worn");
+                    log(msg);
+                }
+            }
             it = equips_.erase(it);
             continue;
         }
 
-        // Timed out waiting for asset or equip confirmation?
         if (pe.equipped && nowMs - pe.equippedMs >= kEquipVerifyMs) {
             ++failedInBatch_;
+            if (pe.isSingleWardrobe) lastEvent_ = "Not applied";
+            if (log) {
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "wardrobe: item 0x%08X (cat 0x%08X) did not appear after equip",
+                              pe.item, pe.category);
+                log(msg);
+            }
             it = equips_.erase(it);
             continue;
         }
         if (!pe.equipped && nowMs - pe.startedMs >= kLoadTimeoutMs) {
             ++failedInBatch_;
+            if (pe.isSingleWardrobe) lastEvent_ = "Load timeout";
+            if (log) {
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "wardrobe: item 0x%08X timed out waiting for asset", pe.item);
+                log(msg);
+            }
             it = equips_.erase(it);
             continue;
         }
@@ -679,6 +850,7 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
             const int res = AssetResidentGuarded(pe.key.data());
             if (res < 0) {
                 ++failedInBatch_;
+                if (pe.isSingleWardrobe) lastEvent_ = "Asset error";
                 it = equips_.erase(it);
                 continue;
             }
@@ -687,8 +859,14 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
                     const int req = AssetRequestGuarded(pe.key.data());
                     pe.requested = true;
                     if (req <= 0) {
-                        // Game refused request (e.g. item has no variant for this body).
                         ++failedInBatch_;
+                        if (pe.isSingleWardrobe) lastEvent_ = "Not wearable";
+                        if (log) {
+                            char msg[128];
+                            std::snprintf(msg, sizeof(msg), "wardrobe: item 0x%08X refused by asset_request (req=%d)",
+                                          pe.item, req);
+                            log(msg);
+                        }
                         it = equips_.erase(it);
                         continue;
                     }
@@ -697,17 +875,22 @@ void OutfitApplier::Tick(PedRef ped, std::uint64_t nowMs, const EquipNativeFn& e
                 continue;
             }
 
-            // Asset is resident! Equip at most 4 pieces per frame so the game never hitches.
             if (equipsThisFrame < 4) {
                 std::uint64_t lo = 0;
                 std::uint64_t hi = 0;
                 std::memcpy(&lo, pe.key.data(), 8);
                 std::memcpy(&hi, pe.key.data() + 8, 4);
-                (void)equipFn(ped, lo, hi);
+                const bool took = equipFn(ped, lo, hi);
                 pe.equipped = true;
                 pe.equippedMs = nowMs;
                 ++pe.attempts;
                 ++equipsThisFrame;
+                if (pe.isSingleWardrobe && log) {
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), "wardrobe: equip native called for 0x%08X -> took=%d",
+                                  pe.item, took ? 1 : 0);
+                    log(msg);
+                }
             }
         }
         ++it;
@@ -722,12 +905,14 @@ std::string OutfitApplier::StatusText() const {
     char buf[64];
     if (IsBusy()) {
         std::snprintf(buf, sizeof(buf), "Syncing (%zu left)", equips_.size() + removes_.size());
-    } else if (lastEquippedCount_ > 0) {
-        std::snprintf(buf, sizeof(buf), "%d pieces", lastEquippedCount_);
-    } else {
-        return "Ready";
+        return buf;
     }
-    return buf;
+    if (!lastEvent_.empty()) return lastEvent_;
+    if (lastEquippedCount_ > 0) {
+        std::snprintf(buf, sizeof(buf), "%d pieces", lastEquippedCount_);
+        return buf;
+    }
+    return "Ready";
 }
 
 } // namespace coop_wardrobe

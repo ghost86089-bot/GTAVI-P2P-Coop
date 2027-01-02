@@ -466,6 +466,7 @@ struct CloneSlot {
     coop_p2p::AnimTransitionEvent queuedAnimTransition{};
     bool hasAppliedRemoteOutfit = false;
     coop_wardrobe::OutfitApplier outfitApplier{};
+    coop_wardrobe::AppearanceCloner appearanceCloner{};
 };
 
 struct ProtagonistCombatState {
@@ -4193,13 +4194,43 @@ void run(void*) {
     std::uint32_t p2pGhostCharHash = 0;
     std::uint64_t p2pLastShotSentMs = 0;
     std::uint32_t p2pAppliedWeather = 0;
-    // Real GTA VI build 1794606036 piece-by-piece outfit & wardrobe sync state
+    // Real GTA VI build 1794606036 piece-by-piece outfit, full appearance clone & wardrobe state
     const bool hasEquipPieceNative = api->native_exists(shvi_engine_hash("_0x33E80177B03DA5B6")) != 0;
+    const bool hasOutfitCollectionNatives =
+        hasEquipPieceNative &&
+        api->native_exists(shvi_engine_hash("_0xF3C87E2F9F2FF6B1")) != 0 &&
+        api->native_exists(shvi_engine_hash("_0xB50C7619AE6B8700")) != 0 &&
+        api->native_exists(shvi_engine_hash("_0xAFA09F8BEEEE7FB7")) != 0 &&
+        api->native_exists(shvi_engine_hash("_0xFCB8DFE9665755DB")) != 0 &&
+        api->native_exists(shvi_engine_hash("_0x8D7FC24751107432")) != 0;
     coop_wardrobe::Init([api](const char* msg) { api->log(msg); });
     const auto equipPieceNative = [hasEquipPieceNative](coop_wardrobe::PedRef ped, std::uint64_t lo, std::uint64_t hi) -> bool {
         if (!hasEquipPieceNative) return false;
         return shvi::invoke<bool>(shvi::sdk::EngineHash("_0x33E80177B03DA5B6"), ped.lo, ped.hi, lo, hi, std::uint64_t{1});
     };
+    coop_wardrobe::OutfitCollectionNatives outfitCollectionNatives{};
+    if (hasOutfitCollectionNatives) {
+        outfitCollectionNatives.requestCollection = []() -> std::uint32_t {
+            return static_cast<std::uint32_t>(shvi::invoke<std::int32_t>(shvi::sdk::EngineHash("_0xF3C87E2F9F2FF6B1")));
+        };
+        outfitCollectionNatives.copyPedToCollection = [](coop_wardrobe::PedRef ped, std::uint32_t col) -> bool {
+            return shvi::invoke<bool>(shvi::sdk::EngineHash("_0xB50C7619AE6B8700"), ped.lo, ped.hi, static_cast<std::uint64_t>(col));
+        };
+        outfitCollectionNatives.collectionAppearance = [](std::uint32_t col) -> coop_wardrobe::PedRef {
+            const Ref r = shvi::invoke<Ref>(shvi::sdk::EngineHash("_0xAFA09F8BEEEE7FB7"), static_cast<std::uint64_t>(col));
+            return coop_wardrobe::PedRef{r.lo, r.hi};
+        };
+        outfitCollectionNatives.requestLoaded = [](std::uint64_t reqLo, std::uint64_t reqHi) -> bool {
+            return shvi::invoke<bool>(shvi::sdk::EngineHash("_0xFCB8DFE9665755DB"), reqLo, reqHi);
+        };
+        outfitCollectionNatives.applyFull = [](coop_wardrobe::PedRef ped, std::uint64_t reqLo, std::uint64_t reqHi) -> bool {
+            return shvi::invoke<bool>(shvi::sdk::EngineHash("_0x33E80177B03DA5B6"), ped.lo, ped.hi, reqLo, reqHi, std::uint64_t{0});
+        };
+        outfitCollectionNatives.releaseCollection = [](std::uint32_t col) {
+            shvi::invoke<void>(shvi::sdk::EngineHash("_0x8D7FC24751107432"), static_cast<std::uint64_t>(col));
+        };
+    }
+    const bool canFullClone = hasOutfitCollectionNatives && coop_wardrobe::CanCloneFullAppearance();
     const auto wardrobeLog = [api](const char* msg) { api->log(msg); };
     std::uint64_t p2pLocalOutfitFp = 0;
     std::uint64_t p2pLastOutfitScanMs = 0;
@@ -5191,7 +5222,15 @@ void run(void*) {
                     ? 0u
                     : p2pWardrobeItems[static_cast<std::size_t>(view.p2pWardrobeIndex)].item;
                 if (const auto c0 = find_active_clone(clones, 0); c0 != clones.end()) {
-                    view.p2pOutfitStatus = c0->outfitApplier.StatusText();
+                    if (c0->appearanceCloner.IsBusy()) {
+                        view.p2pOutfitStatus = c0->appearanceCloner.LastStatus();
+                    } else if (c0->outfitApplier.IsBusy() || !c0->outfitApplier.LastEvent().empty()) {
+                        view.p2pOutfitStatus = c0->outfitApplier.StatusText();
+                    } else if (!c0->appearanceCloner.LastStatus().empty()) {
+                        view.p2pOutfitStatus = c0->appearanceCloner.LastStatus();
+                    } else {
+                        view.p2pOutfitStatus = c0->outfitApplier.StatusText();
+                    }
                 }
                 if (view.p2pLanScanning) {
                     for (const auto& h : p2pSession.DiscoveredHosts()) {
@@ -5527,25 +5566,36 @@ void run(void*) {
                     }
                     case coop_menu::Operation::P2PSyncP1Outfit: {
                         const auto c0 = find_active_clone(clones, 0);
-                        if (c0 != clones.end() && coop_wardrobe::CanReadWorn() && coop_wardrobe::CanEquip() && hasEquipPieceNative) {
-                            std::vector<coop_wardrobe::WornKey> worn;
-                            if (coop_wardrobe::ReadWornKeys({player.lo, player.hi}, worn) && !worn.empty()) {
-                                p2pLocalWornKeys = worn;
-                                p2pLocalOutfitFp = coop_wardrobe::ComputeFingerprint(worn);
-                                c0->outfitApplier.SetDesiredFullOutfit(worn, tNow);
-                                c0->hasAppliedRemoteOutfit = true;
-                                if (p2pSession.IsConnected()) {
-                                    const auto pkt = makeOutfitSyncPacket(A::GET_ENTITY_MODEL(player), worn);
-                                    p2pSession.SendOutfitSync(tNow, pkt);
-                                    if (p2pGhostActive && p2pGhostSession.IsConnected()) {
-                                        p2pGhostSession.SendOutfitSync(tNow, pkt);
+                        if (c0 != clones.end()) {
+                            bool startedClone = false;
+                            if (canFullClone) {
+                                c0->outfitApplier.Clear();
+                                startedClone = c0->appearanceCloner.StartClone({player.lo, player.hi}, tNow, outfitCollectionNatives, wardrobeLog);
+                                if (startedClone) {
+                                    c0->hasAppliedRemoteOutfit = true;
+                                    set_status("Cloning P1's full look (hair, piercings, tattoos & clothes) to P2...");
+                                }
+                            }
+                            if (coop_wardrobe::CanReadWorn()) {
+                                std::vector<coop_wardrobe::WornKey> worn;
+                                if (coop_wardrobe::ReadWornKeys({player.lo, player.hi}, worn) && !worn.empty()) {
+                                    p2pLocalWornKeys = worn;
+                                    p2pLocalOutfitFp = coop_wardrobe::ComputeFingerprint(worn);
+                                    if (!startedClone && coop_wardrobe::CanEquip() && hasEquipPieceNative) {
+                                        c0->outfitApplier.SetDesiredFullOutfit(worn, tNow);
+                                        c0->hasAppliedRemoteOutfit = true;
+                                        char msg[96];
+                                        std::snprintf(msg, sizeof(msg), "Syncing P1's %zu clothing & hair pieces to P2...", worn.size());
+                                        set_status(msg);
+                                    }
+                                    if (p2pSession.IsConnected()) {
+                                        const auto pkt = makeOutfitSyncPacket(A::GET_ENTITY_MODEL(player), worn);
+                                        p2pSession.SendOutfitSync(tNow, pkt);
+                                        if (p2pGhostActive && p2pGhostSession.IsConnected()) {
+                                            p2pGhostSession.SendOutfitSync(tNow, pkt);
+                                        }
                                     }
                                 }
-                                char msg[96];
-                                std::snprintf(msg, sizeof(msg), "Syncing P1's %zu clothing & hair pieces to P2...", worn.size());
-                                set_status(msg);
-                            } else {
-                                set_status("Could not read P1's worn pieces right now");
                             }
                         } else {
                             set_status("P2 / Ghost must be active to sync outfit");
@@ -5555,10 +5605,14 @@ void run(void*) {
                     case coop_menu::Operation::P2PToggleGhostOutfitSync: {
                         p2pGhostAutoSyncOutfit = !p2pGhostAutoSyncOutfit;
                         if (p2pGhostAutoSyncOutfit) {
-                            p2pLocalOutfitFp = 0; // Trigger immediate re-sync
-                            set_status("Ghost auto-sync outfit: ON (copies P1's clothes automatically)");
+                            p2pLocalOutfitFp = 0; // Trigger immediate full look re-clone
+                            if (const auto c0 = find_active_clone(clones, 0); c0 != clones.end() && canFullClone) {
+                                c0->outfitApplier.Clear();
+                                c0->appearanceCloner.StartClone({player.lo, player.hi}, tNow, outfitCollectionNatives, wardrobeLog);
+                            }
+                            set_status("Ghost auto-sync full look: ON (copies P1's hair, piercings, tattoos & clothes)");
                         } else {
-                            set_status("Ghost auto-sync outfit: OFF (you can dress P2 / Ghost independently)");
+                            set_status("Ghost auto-sync full look: OFF (dress P2 / Ghost independently from Wardrobe)");
                         }
                         break;
                     }
@@ -5582,15 +5636,35 @@ void run(void*) {
                         break;
                     }
                     case coop_menu::Operation::P2PWardrobeNext: {
-                        if (!p2pWardrobeItems.empty()) {
+                        const auto c0 = find_active_clone(clones, 0);
+                        if (c0 != clones.end() && !p2pWardrobeItems.empty() && coop_wardrobe::CanEquip() && hasEquipPieceNative) {
                             p2pWardrobeIndex = (p2pWardrobeIndex + 1) % static_cast<int>(p2pWardrobeItems.size());
+                            const auto& entry = p2pWardrobeItems[static_cast<std::size_t>(p2pWardrobeIndex)];
+                            if (p2pGhostActive) p2pGhostAutoSyncOutfit = false;
+                            c0->appearanceCloner.Cancel(outfitCollectionNatives);
+                            c0->outfitApplier.QueueSingleEquip(entry.key, tNow);
+                            c0->hasAppliedRemoteOutfit = true;
+                            char msg[96];
+                            std::snprintf(msg, sizeof(msg), "Equipping wardrobe #%d/%zu (0x%08X) on P2...",
+                                          p2pWardrobeIndex + 1, p2pWardrobeItems.size(), entry.item);
+                            set_status(msg);
                         }
                         break;
                     }
                     case coop_menu::Operation::P2PWardrobePrev: {
-                        if (!p2pWardrobeItems.empty()) {
+                        const auto c0 = find_active_clone(clones, 0);
+                        if (c0 != clones.end() && !p2pWardrobeItems.empty() && coop_wardrobe::CanEquip() && hasEquipPieceNative) {
                             const int n = static_cast<int>(p2pWardrobeItems.size());
                             p2pWardrobeIndex = (p2pWardrobeIndex - 1 + n) % n;
+                            const auto& entry = p2pWardrobeItems[static_cast<std::size_t>(p2pWardrobeIndex)];
+                            if (p2pGhostActive) p2pGhostAutoSyncOutfit = false;
+                            c0->appearanceCloner.Cancel(outfitCollectionNatives);
+                            c0->outfitApplier.QueueSingleEquip(entry.key, tNow);
+                            c0->hasAppliedRemoteOutfit = true;
+                            char msg[96];
+                            std::snprintf(msg, sizeof(msg), "Equipping wardrobe #%d/%zu (0x%08X) on P2...",
+                                          p2pWardrobeIndex + 1, p2pWardrobeItems.size(), entry.item);
+                            set_status(msg);
                         }
                         break;
                     }
@@ -5600,10 +5674,12 @@ void run(void*) {
                             const int idx = std::clamp(p2pWardrobeIndex, 0, static_cast<int>(p2pWardrobeItems.size()) - 1);
                             const auto& entry = p2pWardrobeItems[static_cast<std::size_t>(idx)];
                             if (p2pGhostActive) p2pGhostAutoSyncOutfit = false; // Keep custom clothes on Ghost
+                            c0->appearanceCloner.Cancel(outfitCollectionNatives);
                             c0->outfitApplier.QueueSingleEquip(entry.key, tNow);
                             c0->hasAppliedRemoteOutfit = true;
                             char msg[96];
-                            std::snprintf(msg, sizeof(msg), "Equipping wardrobe item #%d (0x%08X) on P2 / Ghost...", idx + 1, entry.item);
+                            std::snprintf(msg, sizeof(msg), "Equipping wardrobe #%d/%zu (0x%08X) on P2...",
+                                          idx + 1, p2pWardrobeItems.size(), entry.item);
                             set_status(msg);
                         }
                         break;
@@ -5622,6 +5698,7 @@ void run(void*) {
                                 }
                                 if (toRemove != 0) {
                                     if (p2pGhostActive) p2pGhostAutoSyncOutfit = false;
+                                    c0->appearanceCloner.Cancel(outfitCollectionNatives);
                                     c0->outfitApplier.QueueSingleRemove(toRemove, tNow);
                                     char msg[96];
                                     std::snprintf(msg, sizeof(msg), "Removing piece 0x%08X from P2 / Ghost", toRemove);
@@ -7025,6 +7102,12 @@ void run(void*) {
                         p2pSession.SendOutfitSync(tNow, pkt);
                         if (p2pGhostActive && p2pGhostAutoSyncOutfit && p2pGhostSession.IsConnected()) {
                             p2pGhostSession.SendOutfitSync(tNow, pkt);
+                            if (canFullClone) {
+                                if (const auto c0 = find_active_clone(clones, 0); c0 != clones.end()) {
+                                    c0->outfitApplier.Clear();
+                                    c0->appearanceCloner.StartClone({player.lo, player.hi}, tNow, outfitCollectionNatives, wardrobeLog);
+                                }
+                            }
                         }
                         char omsg[140];
                         std::snprintf(omsg, sizeof(omsg),
@@ -7053,18 +7136,44 @@ void run(void*) {
                 if (cloneSlot >= 0) {
                     const auto it = find_active_clone(clones, static_cast<std::size_t>(cloneSlot));
                     if (it != clones.end()) {
-                        it->outfitApplier.SetDesiredFullOutfit(worn, tNow);
-                        it->hasAppliedRemoteOutfit = true;
+                        // For local Ghost Player with auto-sync ON, prefer native AppearanceCloner
+                        // so hair dye, piercings & tattoos copy 100% faithfully.
+                        if (p2pGhostActive && cloneSlot == 0 && p2pGhostAutoSyncOutfit && canFullClone) {
+                            it->outfitApplier.Clear();
+                            it->appearanceCloner.StartClone({player.lo, player.hi}, tNow, outfitCollectionNatives, wardrobeLog);
+                            it->hasAppliedRemoteOutfit = true;
+                        } else if (!(p2pGhostActive && cloneSlot == 0 && !p2pGhostAutoSyncOutfit)) {
+                            it->outfitApplier.SetDesiredFullOutfit(worn, tNow);
+                            it->hasAppliedRemoteOutfit = true;
+                        }
                     }
                 }
             }
 
-            // Tick non-blocking per-frame wardrobe applier for every active clone.
+            // Auto-populate P2 / Ghost's owned wardrobe items once P2 is active so the Wardrobe menu is ready immediately.
+            if (p2pWardrobeItems.empty() && coop_wardrobe::CanReadWardrobe()) {
+                if (const auto c0 = find_active_clone(clones, 0); c0 != clones.end()) {
+                    std::vector<coop_wardrobe::WardrobeEntry> items;
+                    if (coop_wardrobe::ReadWardrobeForPed({c0->actor.lo, c0->actor.hi}, items) && !items.empty()) {
+                        p2pWardrobeItems = std::move(items);
+                        p2pWardrobeIndex = 0;
+                        char wmsg[96];
+                        std::snprintf(wmsg, sizeof(wmsg), "story_probe: auto-loaded %zu owned wardrobe items for P2 / Ghost",
+                                      p2pWardrobeItems.size());
+                        api->log(wmsg);
+                    }
+                }
+            }
+
+            // Tick non-blocking per-frame appearance cloner & wardrobe applier for every active clone.
             if (coop_wardrobe::CanEquip() && hasEquipPieceNative) {
                 for (auto& c : clones) {
                     if (c.isRemotePeer && !c.hasAppliedRemoteOutfit) {
                         const int peerSlot = p2pSession.CloneSlotToPeerSlot(c.slotId);
-                        if (peerSlot >= 0 && peerSlot < coop_p2p::kMaxPlayers &&
+                        if (p2pGhostActive && p2pGhostAutoSyncOutfit && c.slotId == 0 && canFullClone) {
+                            c.appearanceCloner.StartClone({player.lo, player.hi}, tNow, outfitCollectionNatives, wardrobeLog);
+                            c.hasAppliedRemoteOutfit = true;
+                        } else if (peerSlot >= 0 && peerSlot < coop_p2p::kMaxPlayers &&
                             !p2pPeerLatestOutfit[static_cast<std::size_t>(peerSlot)].empty()) {
                             c.outfitApplier.SetDesiredFullOutfit(
                                 p2pPeerLatestOutfit[static_cast<std::size_t>(peerSlot)], tNow);
@@ -7074,6 +7183,9 @@ void run(void*) {
                             c.outfitApplier.SetDesiredFullOutfit(p2pLocalWornKeys, tNow);
                             c.hasAppliedRemoteOutfit = true;
                         }
+                    }
+                    if (canFullClone) {
+                        c.appearanceCloner.Tick({c.actor.lo, c.actor.hi}, tNow, outfitCollectionNatives, wardrobeLog);
                     }
                     c.outfitApplier.Tick({c.actor.lo, c.actor.hi}, tNow, equipPieceNative, wardrobeLog);
                 }

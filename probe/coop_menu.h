@@ -257,31 +257,32 @@ public:
                                                : view.clones[0].character, kStatus)
                     .Hint("Sync P1's exact hair/shirt/pants/shoes or equip wardrobe clothes directly on P2 / Ghost");
                 if (view.p2pWardrobeReady) {
-                    outfitPage.Section("Real Outfit & Hair Sync (" +
+                    outfitPage.Section("Full Look Sync (" +
                                        (view.p2pOutfitStatus.empty() ? std::string("Ready") : view.p2pOutfitStatus) + ")");
-                    Button(outfitPage, "Copy P1's Exact Outfit & Hair Now", {Operation::P2PSyncP1Outfit})
-                        .Tag("Sync", kTagOn)
-                        .Hint("Copies every worn piece (hair, shirt, pants, shoes, accessories) from P1 onto P2 / Ghost");
+                    Button(outfitPage, "Copy P1 Full Look (Hair, Piercings, Tattoos)", {Operation::P2PSyncP1Outfit})
+                        .Tag("Clone", kTagOn)
+                        .Hint("Clones P1's exact hair, hair color, piercings, tattoos, makeup & clothes onto P2 / Ghost");
                     if (view.p2pGhostActive) {
-                        Button(outfitPage, "Auto-Sync P1 Outfit to Ghost", {Operation::P2PToggleGhostOutfitSync})
+                        Button(outfitPage, "Auto-Sync P1 Full Look to Ghost", {Operation::P2PToggleGhostOutfitSync})
                             .Tag(view.p2pGhostAutoSyncOutfit ? "On" : "Off",
                                  view.p2pGhostAutoSyncOutfit ? kTagOn : kTagMuted)
-                            .Hint("ON: Ghost automatically copies P1's clothes. OFF: Dress Ghost independently from Wardrobe");
+                            .Hint("ON: Ghost automatically copies P1's hair/tattoos/clothes. OFF: Dress Ghost from Wardrobe");
                     }
                     outfitPage.Section("Change P2 / Ghost Clothes (Wardrobe)");
                     if (view.p2pWardrobeCount > 0) {
                         char itemLabel[96];
-                        std::snprintf(itemLabel, sizeof(itemLabel), "Equip Wardrobe Item #%d / %d",
+                        std::snprintf(itemLabel, sizeof(itemLabel), "Next Item & Equip on P2 (#%d / %d)",
                                       view.p2pWardrobeIndex + 1, view.p2pWardrobeCount);
                         char hashTag[24];
                         std::snprintf(hashTag, sizeof(hashTag), "0x%08X", view.p2pWardrobeSelectedHash);
-                        Button(outfitPage, itemLabel, {Operation::P2PWardrobeEquip})
+                        Button(outfitPage, itemLabel, {Operation::P2PWardrobeNext})
                             .Tag(hashTag, kTagOn)
-                            .Hint("Equips the selected owned wardrobe clothing/hair piece directly onto P2 / Ghost");
-                        Button(outfitPage, "Next Wardrobe Item", {Operation::P2PWardrobeNext})
-                            .Hint("Cycle forward through your owned GTA VI wardrobe items compatible with P2's body");
-                        Button(outfitPage, "Previous Wardrobe Item", {Operation::P2PWardrobePrev})
-                            .Hint("Cycle backward through your owned GTA VI wardrobe items");
+                            .Hint("Cycle forward and immediately equip the next owned clothing/hair item onto P2 / Ghost");
+                        Button(outfitPage, "Previous Item & Equip on P2", {Operation::P2PWardrobePrev})
+                            .Hint("Cycle backward and immediately equip the previous owned clothing/hair item onto P2 / Ghost");
+                        Button(outfitPage, "Re-Equip Selected Item on P2", {Operation::P2PWardrobeEquip})
+                            .Tag(view.p2pOutfitStatus.empty() ? "Equip" : view.p2pOutfitStatus, kTagMuted)
+                            .Hint("Apply the currently selected wardrobe item again onto P2 / Ghost");
                     } else {
                         Button(outfitPage, "Load Owned Wardrobe Items", {Operation::P2PWardrobeRefresh})
                             .Tag("Scan", kTagCreating)
