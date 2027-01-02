@@ -1077,15 +1077,16 @@ struct CoopCamera {
             currentPitch = targetPitch;
             fov = targetFov;
         } else {
-            float lookAlpha  = 1.0f - std::exp(-11.0f * dt);
-            float zoomAlpha  = 1.0f - std::exp(-4.5f * dt);
-            float pitchAlpha = 1.0f - std::exp(-12.0f * dt);
+            float lookAlpha  = 1.0f - std::exp(-(singleTarget ? 22.0f : 11.0f) * dt);
+            float zoomAlpha  = 1.0f - std::exp(-(singleTarget ? 10.0f : 4.5f) * dt);
+            float pitchAlpha = 1.0f - std::exp(-(singleTarget ? 18.0f : 12.0f) * dt);
             lookAt = lerp_vec3(lookAt, desiredLook, lookAlpha);
             currentRadius = currentRadius + (targetRadius - currentRadius) * zoomAlpha;
             currentPitch  = currentPitch  + (targetPitch  - currentPitch)  * pitchAlpha;
             fov = fov + (targetFov - fov) * zoomAlpha;
         }
 
+        const Vec3 prevCamPos = camPos;
         float fx = -std::sin(yawRad);
         float fy =  std::cos(yawRad);
         float horiz = currentRadius * std::cos(currentPitch);
@@ -1096,17 +1097,31 @@ struct CoopCamera {
             lookAt.z + vert
         };
 
-        publish_view(dt);
+        Vec3 camVel{0.0f, 0.0f, 0.0f};
+        if (singleTarget && dt > 0.001f && finite(prevCamPos) && dist_sq(prevCamPos, camPos) < 25.0f * 25.0f) {
+            camVel.x = std::clamp((camPos.x - prevCamPos.x) / dt, -20.0f, 20.0f);
+            camVel.y = std::clamp((camPos.y - prevCamPos.y) / dt, -20.0f, 20.0f);
+            camVel.z = std::clamp((camPos.z - prevCamPos.z) / dt, -15.0f, 15.0f);
+        }
+
+        publish_view(dt, singleTarget, camVel);
     }
 
-    void publish_view(float dt) {
+    void publish_view(float dt, bool useMovingVel = false, Vec3 camVel = {}) {
         Vec3 forward, right, up;
         if (build_cam_basis_3d(camPos, lookAt, forward, right, up)) {
             const CoopCameraView view{{{right.x, right.y, right.z, 0.0f},
                                        {forward.x, forward.y, forward.z, 0.0f},
                                        {up.x, up.y, up.z, 0.0f},
-                                       {camPos.x, camPos.y, camPos.z, 1.0f}}, fov};
-            if (shvi::invoke<std::int32_t>(kPublishCoopView, &view, &renderedView) == kCoopViewApplied) {
+                                       {camPos.x, camPos.y, camPos.z, 1.0f}},
+                                      fov,
+                                      {camVel.x, camVel.y, camVel.z, 0.0f}};
+            const bool hasMoving = useMovingVel && shvi::api()->native_exists(kPublishMovingCoopView) != 0;
+            const std::int32_t res = hasMoving
+                ? shvi::invoke<std::int32_t>(kPublishMovingCoopView, &view)
+                : shvi::invoke<std::int32_t>(kPublishCoopView, &view, &renderedView);
+            if (res == kCoopViewApplied) {
+                if (hasMoving) renderedView = view;
                 if (!renderConfirmed) shvi::api()->log("story_probe: coop gameplay viewport updated");
                 renderConfirmed = true;
                 timeWithoutViewport = 0.0f;
@@ -4096,12 +4111,15 @@ bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::u
     if (!clone.wasMoving || clone.lastTaskHdgRad < 0.0f) return true;
     const auto elapsed = now - clone.lastWalkTaskMs;
     const float turn = angle_diff_rad(heading, clone.lastTaskHdgRad);
-    // Do NOT restart TASK_GO_TO_COORD_ANY_MEANS every 340ms while running/sprinting straight:
-    // GTA VI needs an uninterrupted locomotion task + far enough goal (10-16m) to accelerate
-    // into the full steady-state run/sprint animation cycle!
-    const std::uint64_t maxHoldMs = pace >= 1.75f ? 900 : 340;
-    return turn > 0.24f || (elapsed >= 45 && (turn > 0.12f ||
-        std::fabs(pace - clone.lastWalkPace) > 0.35f)) || elapsed >= maxHoldMs;
+    // While running/sprinting, let SET_PED_DESIRED_HEADING handle gentle mouse curves without
+    // restarting TASK_GO_TO_COORD_ANY_MEANS (which causes micro-stuttering on every turn!).
+    const bool fast = pace >= 1.75f;
+    const float hardTurn = fast ? 0.42f : 0.24f;
+    const float softTurn = fast ? 0.26f : 0.14f;
+    const std::uint64_t maxHoldMs = fast ? 850 : 340;
+    return turn > hardTurn ||
+        (elapsed >= (fast ? 110u : 45u) && (turn > softTurn || std::fabs(pace - clone.lastWalkPace) > 0.35f)) ||
+        elapsed >= maxHoldMs;
 }
 
 Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx) {
@@ -7115,8 +7133,9 @@ void run(void*) {
 
             // Periodically scan P1's real worn pieces (hair, shirt, pants, shoes, accessories) and
             // broadcast via reliable OutfitSync whenever P1 changes clothes or a new peer connects.
+            const std::uint64_t outfitScanIntervalMs = p2pControlP2 ? 1500 : 300;
             if (p2pSession.IsConnected() && coop_wardrobe::CanReadWorn() &&
-                tNow - p2pLastOutfitScanMs >= 300) {
+                tNow - p2pLastOutfitScanMs >= outfitScanIntervalMs) {
                 p2pLastOutfitScanMs = tNow;
                 std::vector<coop_wardrobe::WornKey> worn;
                 if (coop_wardrobe::ReadWornKeys({player.lo, player.hi}, worn) && !worn.empty()) {
@@ -8087,6 +8106,7 @@ void run(void*) {
                         joaat("INPUT_MELEE_ATTACK_LIGHT"),
                         joaat("INPUT_MELEE_ATTACK_HEAVY"),
                         joaat("INPUT_COVER"),
+                        kOpenWeaponWheel,
                     };
                     for (std::uint32_t ctrl : kP1FreezeControls) {
                         A::DISABLE_CONTROL_ACTION(0, ctrl, true);
